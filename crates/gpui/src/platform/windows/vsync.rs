@@ -11,6 +11,39 @@ use windows::Win32::{
     System::Performance::QueryPerformanceFrequency,
 };
 
+/// Paused vsync: the VSyncProvider thread stops invalidating windows and sleeps until
+/// resumed (Quiet: an idle-frozen app must not wake 60 times a second).
+static VSYNC_PAUSED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Pause or resume the vsync-driven redraw of every window. While paused, windows only
+/// repaint when the system invalidates them (WM_PAINT from resizing, uncovering, etc.);
+/// resume (pass false) before any content change must reach the screen.
+pub fn set_vsync_paused(paused: bool) {
+    let (lock, wake) = &VSYNC_PAUSED;
+    if let Ok(mut current) = lock.lock()
+        && *current != paused
+    {
+        *current = paused;
+        if !paused {
+            wake.notify_all();
+        }
+    }
+}
+
+/// Block the calling (VSyncProvider) thread while vsync is paused.
+pub(crate) fn wait_while_vsync_paused() {
+    let (lock, wake) = &VSYNC_PAUSED;
+    if let Ok(mut paused) = lock.lock() {
+        while *paused {
+            match wake.wait(paused) {
+                Ok(next) => paused = next,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
     let mut frequency = 0;
     // On systems that run Windows XP or later, the function will always succeed and
