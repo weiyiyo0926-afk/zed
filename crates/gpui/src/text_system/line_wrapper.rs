@@ -64,8 +64,13 @@ impl LineWrapper {
                                 last_candidate_width = width;
                             }
                         } else {
-                            // CJK may not be space separated, e.g.: `Hello world你好世界`
-                            if c != ' ' && first_non_whitespace_ix.is_some() {
+                            // CJK may not be space separated, e.g.: `Hello world你好世界`.
+                            // Chinese and Japanese line breaking (kinsoku): never before
+                            // closing punctuation (，。」…) nor after opening punctuation (「（…).
+                            if c != ' '
+                                && first_non_whitespace_ix.is_some()
+                                && Self::may_break_between(prev_c, c)
+                            {
                                 last_candidate_ix = ix;
                                 last_candidate_width = width;
                             }
@@ -161,6 +166,32 @@ impl LineWrapper {
         }
 
         line
+    }
+
+    /// Whether a line may break between `prev` and `next` under the CJK line breaking rules
+    /// (kinsoku shori): closing punctuation never starts a line and opening punctuation
+    /// never ends one.
+    pub(crate) fn may_break_between(prev: char, next: char) -> bool {
+        !Self::is_no_line_start(next) && !Self::is_no_line_end(prev)
+    }
+
+    /// Closing punctuation that must stay at the end of the previous line.
+    fn is_no_line_start(c: char) -> bool {
+        matches!(
+            c,
+            '，' | '。' | '、' | '；' | '：' | '？' | '！' | '．' | '）' | '」' | '』' | '》'
+                | '〉' | '】' | '〕' | '〗' | '｝' | '］' | '”' | '’' | '…' | '‥' | '～' | '·'
+                | '・' | '々' | 'ー' | ')' | ']' | '}' | '?' | '!' | ';'
+        )
+    }
+
+    /// Opening punctuation that must stay at the start of the next line.
+    fn is_no_line_end(c: char) -> bool {
+        matches!(
+            c,
+            '（' | '「' | '『' | '《' | '〈' | '【' | '〔' | '〖' | '｛' | '［' | '“' | '‘' | '(' | '['
+                | '{'
+        )
     }
 
     /// Any character in this list should be treated as a word character,
@@ -617,6 +648,22 @@ mod tests {
         // Runs res: Run0 { string: abcd, len: 4, ... }, Run1 { string: efgh, len:
         // 4, ... }, Run2 { string: …, len: 3, ... }
         perform_test("abcdefgh…", &[4, 4, 4], &[4, 4, 3]);
+    }
+
+    #[test]
+    fn test_kinsoku_breaks() {
+        // Closing punctuation stays on the line it closes.
+        assert!(!LineWrapper::may_break_between('久', '，'));
+        assert!(!LineWrapper::may_break_between('用', '。'));
+        assert!(!LineWrapper::may_break_between('话', '」'));
+        assert!(!LineWrapper::may_break_between('a', '!'));
+        // Opening punctuation stays with what it opens.
+        assert!(!LineWrapper::may_break_between('「', '好'));
+        assert!(!LineWrapper::may_break_between('（', '注'));
+        // Between ordinary CJK characters a line may still break.
+        assert!(LineWrapper::may_break_between('你', '好'));
+        assert!(LineWrapper::may_break_between('，', '你'));
+        assert!(LineWrapper::may_break_between('世', '「'));
     }
 
     #[test]
