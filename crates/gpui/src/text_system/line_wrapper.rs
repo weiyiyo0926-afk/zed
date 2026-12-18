@@ -102,6 +102,20 @@ impl LineWrapper {
                 };
 
                 width += item_width;
+                // Kinsoku hanging: with no earlier break point, a character that may not
+                // start a line (，。」…) stays at the end of this one instead of opening
+                // the next; the following character breaks.
+                if width > wrap_width
+                    && ix > last_wrap_ix
+                    && last_candidate_ix == 0
+                    && let WrapBoundaryCandidate::Char { character } = candidate
+                    && !Self::may_break_between(prev_c, character)
+                {
+                    prev_c = new_prev_c;
+                    continue;
+                }
+                // The next character is compared with this one even when a line ends here.
+                let current_c = new_prev_c;
                 if width > wrap_width && ix > last_wrap_ix {
                     if let (None, Some(first_non_whitespace_ix)) = (indent, first_non_whitespace_ix)
                     {
@@ -123,6 +137,7 @@ impl LineWrapper {
                         width += self.width_for_char(' ') * indent as f32;
                     }
 
+                    prev_c = current_c;
                     return Some(Boundary::new(last_wrap_ix, indent.unwrap_or(0)));
                 }
 
@@ -648,6 +663,23 @@ mod tests {
         // Runs res: Run0 { string: abcd, len: 4, ... }, Run1 { string: efgh, len:
         // 4, ... }, Run2 { string: …, len: 3, ... }
         perform_test("abcdefgh…", &[4, 4, 4], &[4, 4, 3]);
+    }
+
+    #[test]
+    fn test_kinsoku_wrap() {
+        let mut wrapper = build_wrapper();
+        // Seven characters fit in 72 px (see test_wrap_line). The comma would open the
+        // second line, so the break moves one character back.
+        let boundaries: Vec<_> = wrapper
+            .wrap_line(&[LineFragment::text("一二三四五六七，八")], px(72.))
+            .collect();
+        assert_eq!(boundaries.first().map(|b| b.ix), Some("一二三四五六".len()));
+        // No break point before it: the comma hangs at the line end and the next
+        // character starts the new line.
+        let boundaries: Vec<_> = wrapper
+            .wrap_line(&[LineFragment::text("aaaaaaa，b")], px(72.))
+            .collect();
+        assert_eq!(boundaries.first().map(|b| b.ix), Some("aaaaaaa，".len()));
     }
 
     #[test]

@@ -187,6 +187,16 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
+            // Kinsoku hanging: with no earlier break point, a character that may not start
+            // a line (，。」…) stays at the end of this one; the next glyph breaks.
+            if width > wrap_width
+                && boundary > last_boundary
+                && last_candidate_ix.is_none()
+                && !LineWrapper::may_break_between(prev_ch, ch)
+            {
+                prev_ch = ch;
+                continue;
+            }
             if width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
