@@ -197,6 +197,7 @@ impl LineWrapper {
             '，' | '。' | '、' | '；' | '：' | '？' | '！' | '．' | '）' | '」' | '』' | '》'
                 | '〉' | '】' | '〕' | '〗' | '｝' | '］' | '”' | '’' | '…' | '‥' | '～' | '·'
                 | '・' | '々' | 'ー' | ')' | ']' | '}' | '?' | '!' | ';'
+                | ',' | '.' | ':'
         )
     }
 
@@ -689,6 +690,9 @@ mod tests {
         assert!(!LineWrapper::may_break_between('用', '。'));
         assert!(!LineWrapper::may_break_between('话', '」'));
         assert!(!LineWrapper::may_break_between('a', '!'));
+        assert!(!LineWrapper::may_break_between('好', ','));
+        assert!(!LineWrapper::may_break_between('好', '.'));
+        assert!(!LineWrapper::may_break_between('好', ':'));
         // Opening punctuation stays with what it opens.
         assert!(!LineWrapper::may_break_between('「', '好'));
         assert!(!LineWrapper::may_break_between('（', '注'));
