@@ -1,0 +1,292 @@
+//! Justification geometry for wrapped text.
+//!
+//! The plan is computed for every wrapped line, independently of the text
+//! alignment in use, and stored with the shared `WrappedLineLayout` so that
+//! `Left` and `Justify` views of the same shaped line share the cache. The
+//! alignment only selects whether the extra advances are applied.
+//!
+//! Lines are split by the shaping layer: a soft-wrapped line that is not the
+//! last line of its shaped hard line is stretched, while the last line of every
+//! shaped line (including a line before a hard newline) stays left aligned.
+
+use crate::Pixels;
+
+/// One shaped glyph of a line, relative to the line's left edge.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JustifyGlyph {
+    pub(crate) ch: char,
+    pub(crate) x: Pixels,
+}
+
+/// Justification geometry for all visual lines of one `WrappedLine`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JustifyPlan {
+    /// Extra advance before each glyph of the unwrapped layout, in glyph order.
+    pub(crate) extra_before: Vec<Pixels>,
+    /// Right edge of every visual line, relative to its left edge.
+    pub(crate) line_ends: Vec<Pixels>,
+    /// Largest line right edge; used for paint bounds.
+    pub(crate) max_line_end: Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlyphKind {
+    Cjk,
+    Latin,
+    Other,
+}
+
+/// Pure planning function. `lines` are the visual lines in order; each entry
+/// holds the line's glyphs (x relative to the line start) and the natural full
+/// line width (including trailing whitespace). Only all but the last visual line
+/// are candidates for justification.
+pub(crate) fn plan_justification(
+    lines: &[(&[JustifyGlyph], Pixels)],
+    wrap_width: Pixels,
+) -> JustifyPlan {
+    let mut plan = JustifyPlan::default();
+    let line_count = lines.len();
+
+    for (line_index, (glyphs, natural_end)) in lines.iter().enumerate() {
+        let is_last = line_index + 1 == line_count;
+        let mut extra_before = vec![Pixels::default(); glyphs.len()];
+        let mut end = *natural_end;
+
+        if !is_last && wrap_width > Pixels::default() {
+            if let Some((end_x, extras)) =
+                justify_line(glyphs, *natural_end, wrap_width)
+            {
+                extra_before = extras;
+                end = end_x;
+            }
+        }
+
+        plan.extra_before.extend(extra_before);
+        plan.line_ends.push(end);
+        if end > plan.max_line_end {
+            plan.max_line_end = end;
+        }
+    }
+
+    plan
+}
+
+fn justify_line(
+    glyphs: &[JustifyGlyph],
+    natural_end: Pixels,
+    wrap_width: Pixels,
+) -> Option<(Pixels, Vec<Pixels>)> {
+    let last_visible = glyphs.iter().rposition(|glyph| !is_space(glyph.ch))?;
+    let trailing = glyphs.len() - 1 - last_visible;
+    let content_end = if trailing > 0 {
+        glyphs[last_visible + 1].x
+    } else {
+        natural_end
+    };
+    let slack = wrap_width - content_end;
+    if slack <= Pixels::default() {
+        return None;
+    }
+
+    let mut targets = Vec::new();
+    let mut previous: Option<GlyphKind> = None;
+    let mut seen_visible = false;
+    let mut space_run = false;
+
+    for (index, glyph) in glyphs.iter().enumerate().take(last_visible + 1) {
+        if is_space(glyph.ch) {
+            space_run = true;
+            continue;
+        }
+        let kind = glyph_kind(glyph.ch);
+        if space_run {
+            // Leading whitespace never creates a gap; whitespace after
+            // visible text is one word-space opportunity at the next word.
+            if seen_visible {
+                targets.push(index);
+            }
+            space_run = false;
+        } else if let Some(previous) = previous {
+            if is_gap(previous, kind) {
+                targets.push(index);
+            }
+        }
+        seen_visible = true;
+        previous = Some(kind);
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let share = slack / targets.len() as f32;
+    let mut extras = vec![Pixels::default(); glyphs.len()];
+    let mut passed = 0usize;
+    for (index, extra) in extras.iter_mut().enumerate() {
+        while passed < targets.len() && targets[passed] <= index {
+            passed += 1;
+        }
+        *extra = share * passed as f32;
+    }
+
+    // Trailing whitespace is not a gap, but it still follows the stretched
+    // content; keep the full line right edge consistent for hit testing.
+    let end = natural_end + share * targets.len() as f32;
+    Some((end, extras))
+}
+
+fn is_space(ch: char) -> bool {
+    ch.is_whitespace()
+}
+
+fn glyph_kind(ch: char) -> GlyphKind {
+    if is_cjk(ch) {
+        GlyphKind::Cjk
+    } else if is_latin_word(ch) {
+        GlyphKind::Latin
+    } else {
+        GlyphKind::Other
+    }
+}
+
+fn is_gap(left: GlyphKind, right: GlyphKind) -> bool {
+    matches!(
+        (left, right),
+        (GlyphKind::Cjk, GlyphKind::Cjk)
+            | (GlyphKind::Cjk, GlyphKind::Latin)
+            | (GlyphKind::Latin, GlyphKind::Cjk)
+    )
+}
+
+/// CJK ideographs, kana, Hangul, CJK punctuation and fullwidth forms. A gap is
+/// only placed between visible characters; whitespace is handled separately.
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x31A0..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE1F
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// ASCII and Latin-script letters/digits. Latin words stay together; only
+/// their spaces and boundaries against CJK characters are justification gaps.
+fn is_latin_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch as u32,
+            0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x024F
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::px;
+
+    fn glyphs(chars: &[(char, f32)]) -> Vec<JustifyGlyph> {
+        chars
+            .iter()
+            .map(|(ch, x)| JustifyGlyph { ch: *ch, x: px(*x) })
+            .collect()
+    }
+
+    fn plan(chars: &[(char, f32)], natural_end: f32, width: f32) -> JustifyPlan {
+        let first = glyphs(chars);
+        // A trailing visual line makes the first line a soft-wrapped,
+        // justified candidate just as it would be in a real paragraph.
+        let tail = glyphs(&[('x', 0.0)]);
+        plan_justification(&[(&first, px(natural_end)), (&tail, px(10.0))], px(width))
+    }
+
+    #[test]
+    fn english_lines_expand_only_at_word_spaces() {
+        // "ab cd": a=0, b=10, space=20, c=30, d=40; width 60 -> 10px slack.
+        let plan = plan(&[('a', 0.0), ('b', 10.0), (' ', 20.0), ('c', 30.0), ('d', 40.0)], 50.0, 60.0);
+        assert_eq!(
+            plan.extra_before,
+            vec![px(0.0), px(0.0), px(0.0), px(10.0), px(10.0), px(0.0)]
+        );
+        assert_eq!(plan.line_ends, vec![px(60.0), px(10.0)]);
+    }
+
+    #[test]
+    fn chinese_lines_expand_between_characters() {
+        // 使(0) 用(10) G(20) P(30) U(40) I(50) 框(60) 架(70), width 80.
+        // Gaps: 使|用, 用|G, I|框, 框|架. Slack = 10.
+        let plan = plan(&[('使', 0.0), ('用', 10.0), ('G', 20.0), ('P', 30.0), ('U', 40.0), ('I', 50.0), ('框', 60.0), ('架', 70.0)], 80.0, 90.0);
+        assert_eq!(
+            plan.extra_before,
+            vec![
+                px(0.0),
+                px(2.5),
+                px(5.0),
+                px(5.0),
+                px(5.0),
+                px(5.0),
+                px(7.5),
+                px(10.0),
+                px(0.0)
+            ]
+        );
+        assert_eq!(plan.line_ends, vec![px(90.0), px(10.0)]);
+    }
+
+    #[test]
+    fn cjk_and_latin_adjacency_creates_gaps() {
+        // "G框I": G|框 (Latin->CJK) and 框|I (CJK->Latin) are both gaps;
+        // the Latin letters themselves add no internal gap.
+        let plan = plan(&[('G', 0.0), ('框', 10.0), ('I', 20.0)], 30.0, 40.0);
+        assert_eq!(
+            plan.extra_before,
+            vec![px(0.0), px(5.0), px(10.0), px(0.0)]
+        );
+        assert_eq!(plan.line_ends, vec![px(40.0), px(10.0)]);
+    }
+
+    #[test]
+    fn last_line_stays_left() {
+        let glyphs = glyphs(&[('a', 0.0), ('b', 10.0), (' ', 20.0), ('c', 30.0)]);
+        let lines = [(&glyphs[..], px(50.0)), (&glyphs[..], px(50.0))];
+        let plan = plan_justification(&lines, px(80.0));
+        assert_eq!(plan.line_ends, vec![px(80.0), px(50.0)]);
+        // First line: the gap before "c" (index 3) gets the 30px slack; the
+        // second (last) line keeps its natural positions.
+        assert_eq!(plan.extra_before[3], px(30.0));
+        assert_eq!(&plan.extra_before[4..], &[px(0.0), px(0.0), px(0.0), px(0.0)]);
+    }
+
+    #[test]
+    fn overfull_line_is_not_compressed() {
+        let plan = plan(&[('a', 0.0), (' ', 10.0), ('b', 20.0)], 30.0, 20.0);
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(30.0), px(10.0)]);
+    }
+
+    #[test]
+    fn long_word_without_gaps_stays_left() {
+        let plan = plan(&[('a', 0.0), ('b', 10.0), ('c', 20.0)], 30.0, 80.0);
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(30.0), px(10.0)]);
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_create_a_gap() {
+        let plan = plan(&[('a', 0.0), (' ', 10.0)], 20.0, 80.0);
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(20.0), px(10.0)]);
+    }
+}

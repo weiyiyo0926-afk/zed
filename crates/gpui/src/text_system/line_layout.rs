@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use collections::FxHashMap;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
@@ -10,6 +12,7 @@ use std::{
 };
 
 use super::LineWrapper;
+use super::justify::{JustifyGlyph, JustifyPlan, plan_justification};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -232,6 +235,11 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    /// Justification geometry for every visual line. Computed for every shaped
+    /// line so a `Left` layout that is later painted with `Justify` reuses the
+    /// same cached geometry instead of hitting a cache entry without offsets.
+    pub(crate) justify: JustifyPlan,
 }
 
 /// A boundary at which a line was wrapped
@@ -241,6 +249,78 @@ pub struct WrapBoundary {
     pub run_ix: usize,
     /// The index of the glyph just before the line was wrapped
     pub glyph_ix: usize,
+}
+
+fn boundary_ordinal(layout: &LineLayout, boundary: &WrapBoundary) -> usize {
+    let mut ordinal = 0;
+    for (run_ix, run) in layout.runs.iter().enumerate() {
+        if run_ix == boundary.run_ix {
+            return ordinal + boundary.glyph_ix;
+        }
+        ordinal += run.glyphs.len();
+    }
+    ordinal
+}
+
+fn glyph_char(text: &str, index: usize) -> char {
+    text.get(index..)
+        .and_then(|rest| rest.chars().next())
+        .unwrap_or('\u{FFFD}')
+}
+
+/// Compute the shared justification geometry for one shaped hard line. This is
+/// independent of the active `TextAlign`; callers only choose whether to apply
+/// it. `wrap_width == None` leaves every line at its natural right edge.
+fn compute_justification(
+    text: &str,
+    layout: &LineLayout,
+    wrap_boundaries: &[WrapBoundary],
+    wrap_width: Option<Pixels>,
+) -> JustifyPlan {
+    let mut flat = Vec::new();
+    for run in &layout.runs {
+        for glyph in &run.glyphs {
+            flat.push((
+                glyph_char(text, glyph.index),
+                glyph.index,
+                glyph.position.x,
+            ));
+        }
+    }
+
+    let boundary_ordinals: Vec<usize> = wrap_boundaries
+        .iter()
+        .map(|boundary| boundary_ordinal(layout, boundary))
+        .collect();
+    let mut starts = Vec::with_capacity(boundary_ordinals.len() + 1);
+    starts.push(0);
+    starts.extend(boundary_ordinals.iter().copied());
+    let mut ends = boundary_ordinals;
+    ends.push(flat.len());
+
+    let mut line_glyphs = Vec::with_capacity(starts.len());
+    let mut natural_ends = Vec::with_capacity(starts.len());
+    for (start, end) in starts.into_iter().zip(ends.into_iter()) {
+        let start_x = flat.get(start).map_or(layout.width, |glyph| glyph.2);
+        let end_x = flat.get(end).map_or(layout.width, |glyph| glyph.2);
+        line_glyphs.push(
+            flat[start..end]
+                .iter()
+                .map(|(ch, _, x)| JustifyGlyph {
+                    ch: *ch,
+                    x: *x - start_x,
+                })
+                .collect::<Vec<_>>(),
+        );
+        natural_ends.push(end_x - start_x);
+    }
+
+    let lines: Vec<(&[JustifyGlyph], Pixels)> = line_glyphs
+        .iter()
+        .zip(natural_ends.iter())
+        .map(|(glyphs, end)| (glyphs.as_slice(), *end))
+        .collect();
+    plan_justification(&lines, wrap_width.unwrap_or(Pixels::ZERO))
 }
 
 impl WrappedLineLayout {
@@ -289,6 +369,153 @@ impl WrappedLineLayout {
     /// The runs in this layout, sans wrapping
     pub fn runs(&self) -> &[ShapedRun] {
         &self.unwrapped_layout.runs
+    }
+
+    fn glyph_positions(&self) -> Vec<(usize, Pixels)> {
+        let mut positions = Vec::new();
+        for run in &self.unwrapped_layout.runs {
+            for glyph in &run.glyphs {
+                positions.push((glyph.index, glyph.position.x));
+            }
+        }
+        positions
+    }
+
+    fn line_ordinal_ranges(&self) -> Vec<(usize, usize)> {
+        let mut starts = Vec::with_capacity(self.wrap_boundaries.len() + 1);
+        starts.push(0);
+        let total_glyphs: usize = self
+            .unwrapped_layout
+            .runs
+            .iter()
+            .map(|run| run.glyphs.len())
+            .sum();
+        let mut ends = Vec::with_capacity(self.wrap_boundaries.len() + 1);
+        for boundary in &self.wrap_boundaries {
+            let ordinal = boundary_ordinal(&self.unwrapped_layout, boundary);
+            ends.push(ordinal);
+            starts.push(ordinal);
+        }
+        ends.push(total_glyphs);
+        starts.into_iter().zip(ends).collect()
+    }
+
+    /// Index for a mouse position when the layout is drawn with `align`.
+    /// `Justify` uses the same per-line offsets as painting; the other
+    /// alignments keep the historical mapping.
+    pub fn index_for_position_with_align(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+    ) -> Result<usize, usize> {
+        if align != TextAlign::Justify {
+            return self._index_for_position(position, line_height, false);
+        }
+
+        let wrapped_line_ix = (position.y / line_height) as usize;
+        let ranges = self.line_ordinal_ranges();
+        let Some(&(start_ordinal, end_ordinal)) = ranges.get(wrapped_line_ix) else {
+            return Err(0);
+        };
+        let positions = self.glyph_positions();
+        let start_index = positions
+            .get(start_ordinal)
+            .map_or(self.len(), |(index, _)| *index);
+        let end_index = positions
+            .get(end_ordinal)
+            .map_or(self.len(), |(index, _)| *index);
+        let line_start_x = positions
+            .get(start_ordinal)
+            .map_or(Pixels::ZERO, |(_, x)| *x);
+        let end_x = self
+            .justify
+            .line_ends
+            .get(wrapped_line_ix)
+            .copied()
+            .unwrap_or_else(|| self.width());
+
+        if position.x < Pixels::ZERO {
+            return Err(start_index);
+        }
+        if position.x >= end_x {
+            return Err(end_index);
+        }
+
+        let mut result = start_index;
+        for ordinal in start_ordinal..end_ordinal {
+            let x = positions[ordinal].1 - line_start_x
+                + self
+                    .justify
+                    .extra_before
+                    .get(ordinal)
+                    .copied()
+                    .unwrap_or(Pixels::ZERO);
+            if x <= position.x {
+                result = positions[ordinal].0;
+            } else {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Position for a byte index when the layout is drawn with `align`.
+    pub fn position_for_index_with_align(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        align: TextAlign,
+    ) -> Option<Point<Pixels>> {
+        if align != TextAlign::Justify {
+            return self.position_for_index(index, line_height);
+        }
+
+        let ranges = self.line_ordinal_ranges();
+        let positions = self.glyph_positions();
+        let mut line_start_ix = 0;
+        for (line_ix, &(start_ordinal, end_ordinal)) in ranges.iter().enumerate() {
+            let line_end_ix = positions
+                .get(end_ordinal)
+                .map_or(self.len(), |(index, _)| *index);
+            let line_y = line_ix as f32 * line_height;
+            if index < line_start_ix {
+                break;
+            } else if index > line_end_ix {
+                line_start_ix = line_end_ix;
+                continue;
+            }
+
+            let line_end_x = self
+                .justify
+                .line_ends
+                .get(line_ix)
+                .copied()
+                .unwrap_or_else(|| self.width());
+            if index == line_end_ix {
+                return Some(point(line_end_x, line_y));
+            }
+
+            let line_start_x = positions
+                .get(start_ordinal)
+                .map_or(Pixels::ZERO, |(_, x)| *x);
+            let mut x = line_end_x;
+            for ordinal in start_ordinal..end_ordinal {
+                let (glyph_index, glyph_x) = positions[ordinal];
+                if glyph_index >= index {
+                    x = glyph_x - line_start_x
+                        + self
+                            .justify
+                            .extra_before
+                            .get(ordinal)
+                            .copied()
+                            .unwrap_or(Pixels::ZERO);
+                    break;
+                }
+            }
+            return Some(point(x, line_y));
+        }
+        None
     }
 
     /// The index corresponding to a given position in this layout for the given line height.
@@ -521,10 +748,17 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
+            let justify = compute_justification(
+                text.as_ref(),
+                &unwrapped_layout,
+                &wrap_boundaries,
+                wrap_width,
+            );
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
+                justify,
             });
             let key = Arc::new(CacheKey {
                 text,

@@ -346,6 +346,10 @@ pub enum TextAlign {
 
     /// Align the text to the right of the element
     Right,
+
+    /// Justify the text to the element width: all lines except the last are
+    /// stretched at word spaces and CJK character boundaries.
+    Justify,
 }
 
 /// The properties that can be used to style text in GPUI

@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
     register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -316,6 +316,7 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    text_align: TextAlign,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -333,6 +334,7 @@ impl TextLayout {
         let line_height = text_style
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
+        let text_align = text_style.text_align;
 
         let mut runs = if let Some(runs) = runs {
             runs
@@ -373,6 +375,7 @@ impl TextLayout {
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.size.is_some()
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && text_layout.text_align == text_align
                 {
                     return text_layout.size.unwrap();
                 }
@@ -406,6 +409,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        text_align,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +428,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    text_align,
                     size: Some(size),
                     bounds: None,
                 });
@@ -454,13 +459,13 @@ impl TextLayout {
             .unwrap();
 
         let line_height = element_state.line_height;
+        let text_align = element_state.text_align;
         let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
         for line in &element_state.lines {
             line.paint_background(
                 line_origin,
                 line_height,
-                text_style.text_align,
+                text_align,
                 Some(bounds),
                 window,
                 cx,
@@ -469,7 +474,7 @@ impl TextLayout {
             line.paint(
                 line_origin,
                 line_height,
-                text_style.text_align,
+                text_align,
                 Some(bounds),
                 window,
                 cx,
@@ -503,7 +508,11 @@ impl TextLayout {
                 line_start_ix += line.len() + 1;
             } else {
                 let position_within_line = position - line_origin;
-                match line.index_for_position(position_within_line, line_height) {
+                match line.index_for_position_with_align(
+                    position_within_line,
+                    line_height,
+                    element_state.text_align,
+                ) {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
                 }
@@ -537,7 +546,14 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                return Some(
+                    line_origin
+                        + line.position_for_index_with_align(
+                            ix_within_line,
+                            line_height,
+                            element_state.text_align,
+                        )?,
+                );
             }
         }
 

@@ -1,5 +1,6 @@
 mod font_fallbacks;
 mod font_features;
+mod justify;
 mod line;
 mod line_layout;
 mod line_wrapper;

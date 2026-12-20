@@ -7,6 +7,8 @@ use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
+use super::justify::JustifyPlan;
+
 /// Set the text decoration for a run of text.
 #[derive(Debug, Clone)]
 pub struct DecorationRun {
@@ -75,6 +77,7 @@ impl ShapedLine {
             None,
             &self.decoration_runs,
             &[],
+            None,
             window,
             cx,
         )?;
@@ -98,6 +101,7 @@ impl ShapedLine {
             None,
             &self.decoration_runs,
             &[],
+            None,
             window,
             cx,
         )?;
@@ -138,6 +142,7 @@ impl WrappedLine {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
         };
+        let justify = (align == TextAlign::Justify).then_some(&self.layout.justify);
 
         paint_line(
             origin,
@@ -147,6 +152,7 @@ impl WrappedLine {
             align_width,
             &self.decoration_runs,
             &self.wrap_boundaries,
+            justify,
             window,
             cx,
         )?;
@@ -168,6 +174,7 @@ impl WrappedLine {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
         };
+        let justify = (align == TextAlign::Justify).then_some(&self.layout.justify);
 
         paint_line_background(
             origin,
@@ -177,6 +184,7 @@ impl WrappedLine {
             align_width,
             &self.decoration_runs,
             &self.wrap_boundaries,
+            justify,
             window,
             cx,
         )?;
@@ -193,13 +201,17 @@ fn paint_line(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    justify: Option<&JustifyPlan>,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
+    let paint_width = justify.map_or(layout.width, |plan| {
+        layout.width.max(plan.max_line_end)
+    });
     let line_bounds = Bounds::new(
         origin,
         size(
-            layout.width,
+            paint_width,
             line_height * (wrap_boundaries.len() as f32 + 1.),
         ),
     );
@@ -227,11 +239,18 @@ fn paint_line(
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
+        let mut glyph_ordinal = 0usize;
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
+                if let Some(plan) = justify
+                    && let Some(extra) = plan.extra_before.get(glyph_ordinal)
+                {
+                    glyph_origin.x += *extra;
+                }
+                glyph_ordinal += 1;
                 if glyph_ix == 0 && run_ix == 0 {
                     first_glyph_x = glyph_origin.x;
                 }
@@ -430,13 +449,17 @@ fn paint_line_background(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    justify: Option<&JustifyPlan>,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
+    let paint_width = justify.map_or(layout.width, |plan| {
+        layout.width.max(plan.max_line_end)
+    });
     let line_bounds = Bounds::new(
         origin,
         size(
-            layout.width,
+            paint_width,
             line_height * (wrap_boundaries.len() as f32 + 1.),
         ),
     );
@@ -459,11 +482,18 @@ fn paint_line_background(
         );
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
+        let mut glyph_ordinal = 0usize;
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x += glyph.position.x - prev_glyph_position.x;
+                if let Some(plan) = justify
+                    && let Some(extra) = plan.extra_before.get(glyph_ordinal)
+                {
+                    glyph_origin.x += *extra;
+                }
+                glyph_ordinal += 1;
 
                 if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
                     wraps.next();
@@ -584,7 +614,7 @@ fn aligned_origin_x(
     let line_width = end_of_line - last_glyph_x;
 
     match align {
-        TextAlign::Left => origin.x,
+        TextAlign::Left | TextAlign::Justify => origin.x,
         TextAlign::Center => (origin.x * 2.0 + align_width - line_width) / 2.0,
         TextAlign::Right => origin.x + align_width - line_width,
     }
