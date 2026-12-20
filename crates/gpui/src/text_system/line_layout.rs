@@ -918,3 +918,50 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
         *self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TestAppContext, TestDispatcher, TextRun, WindowTextSystem, font};
+    use rand::SeedableRng;
+
+    #[test]
+    fn left_then_justify_uses_the_same_cached_wrapped_line() {
+        let dispatcher = TestDispatcher::new(rand::rngs::StdRng::seed_from_u64(0));
+        let cx = TestAppContext::build(dispatcher, None);
+        let text_system = WindowTextSystem::new(cx.text_system().clone());
+        let text = SharedString::from("一二三四五六七八九十".repeat(8));
+        let run = TextRun {
+            len: text.len(),
+            font: font(".ZedMono"),
+            color: Default::default(),
+            underline: Default::default(),
+            strikethrough: None,
+            background_color: None,
+        };
+        let lines = text_system
+            .shape_text(text.clone(), px(16.0), &[run], Some(px(80.0)), None)
+            .expect("shape the Chinese paragraph");
+        let line = &lines[0];
+
+        // The wrapped line is shaped once; the same cached geometry must
+        // provide the natural (Left) positions and the justified offsets.
+        assert!(
+            line.justify.extra_before.iter().any(|x| *x > px(0.0)),
+            "the CJK line should have justification gaps"
+        );
+        let natural = line
+            .position_for_index(1, px(20.0))
+            .expect("natural position of the second glyph");
+        let justified = line
+            .position_for_index_with_align(1, px(20.0), TextAlign::Justify)
+            .expect("justified position of the second glyph");
+        assert!(
+            justified.x > natural.x,
+            "the second CJK glyph should move right under Justify: natural={:?}, justified={:?}",
+            natural,
+            justified
+        );
+        assert_eq!(line.position_for_index(0, px(20.0)).unwrap().x, px(0.0));
+    }
+}
