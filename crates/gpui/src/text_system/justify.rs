@@ -93,6 +93,12 @@ pub(crate) fn plan_justification(
             }
         }
 
+        // A trailing space still follows the stretched content for hit testing, but the
+        // painted right edge (selection/underline) must never run past the content's
+        // right edge or the wrap width: cap at max(wrap_width, content_end).
+        let content_end = line_content_end(glyphs, *natural_end);
+        end = end.min(wrap_width.max(content_end));
+
         plan.extra_before.extend(extra_before);
         plan.line_ends.push(end);
         if end > plan.max_line_end {
@@ -103,18 +109,25 @@ pub(crate) fn plan_justification(
     plan
 }
 
+/// Right edge of the last non-whitespace glyph; trailing spaces never extend it.
+fn line_content_end(glyphs: &[JustifyGlyph], natural_end: Pixels) -> Pixels {
+    let Some(last_visible) = glyphs.iter().rposition(|glyph| !is_space(glyph.ch)) else {
+        return Pixels::default();
+    };
+    if last_visible + 1 < glyphs.len() {
+        glyphs[last_visible + 1].x
+    } else {
+        natural_end
+    }
+}
+
 fn justify_line(
     glyphs: &[JustifyGlyph],
     natural_end: Pixels,
     wrap_width: Pixels,
 ) -> Option<(Pixels, Vec<Pixels>)> {
     let last_visible = glyphs.iter().rposition(|glyph| !is_space(glyph.ch))?;
-    let trailing = glyphs.len() - 1 - last_visible;
-    let content_end = if trailing > 0 {
-        glyphs[last_visible + 1].x
-    } else {
-        natural_end
-    };
+    let content_end = line_content_end(glyphs, natural_end);
     let slack = wrap_width - content_end;
     if slack <= Pixels::default() {
         return None;
@@ -361,6 +374,21 @@ mod tests {
         let plan = plan(&[('a', 0.0), ('b', 10.0), ('c', 20.0)], 30.0, 80.0);
         assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0), px(0.0)]);
         assert_eq!(plan.line_ends, vec![px(30.0), px(10.0)]);
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_extend_a_justified_line_past_wrap_width() {
+        // "ab " on a justified line: content ends at 30, wrap is 35, the one gap gets
+        // 5px, and the nominal right edge (natural 40 + 5 = 45) is capped to 35.
+        let line = glyphs(&[('a', 0.0), (' ', 10.0), ('b', 20.0), (' ', 30.0)]);
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(40.0)), (&tail, px(10.0))], px(35.0));
+        assert_eq!(plan.extra_before[2], px(5.0));
+        assert_eq!(plan.line_ends[0], px(35.0));
+        // An overfull content edge is still allowed to overflow; trailing space is not.
+        let wide = glyphs(&[('a', 0.0), (' ', 10.0), ('b', 20.0), (' ', 40.0)]);
+        let plan = plan_justification(&[(&wide, px(50.0)), (&tail, px(10.0))], px(35.0));
+        assert_eq!(plan.line_ends[0], px(40.0));
     }
 
     #[test]
