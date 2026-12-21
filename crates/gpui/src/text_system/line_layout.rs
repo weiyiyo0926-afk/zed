@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::LineWrapper;
-use super::justify::{JustifyGlyph, JustifyPlan, plan_justification};
+use super::justify::{JustifyAtom, JustifyPlan, plan_justification};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -337,16 +337,13 @@ fn compute_justification(
         line_glyphs.push(
             flat[start..end]
                 .iter()
-                .map(|(ch, _, x)| JustifyGlyph {
-                    ch: *ch,
-                    x: *x - start_x,
-                })
+                .map(|(ch, _, x)| JustifyAtom::glyph(*ch, *x - start_x))
                 .collect::<Vec<_>>(),
         );
         natural_ends.push(end_x - start_x);
     }
 
-    let lines: Vec<(&[JustifyGlyph], Pixels)> = line_glyphs
+    let lines: Vec<(&[JustifyAtom], Pixels)> = line_glyphs
         .iter()
         .zip(natural_ends.iter())
         .map(|(glyphs, end)| (glyphs.as_slice(), *end))

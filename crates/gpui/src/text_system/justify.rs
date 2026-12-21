@@ -11,11 +11,52 @@
 
 use crate::Pixels;
 
-/// One shaped glyph of a line, relative to the line's left edge.
+/// One atom of a line, relative to the line's left edge: a shaped glyph or an
+/// inline formula box. Formula boxes are never stretched; a justify gap may be
+/// placed before or after them, and their left edge is read from `glyph_x` like
+/// any glyph.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct JustifyGlyph {
-    pub(crate) ch: char,
+pub(crate) struct JustifyAtom {
+    pub(crate) kind: JustifyAtomKind,
     pub(crate) x: Pixels,
+    /// Only formula atoms carry a width of their own; a text glyph's advance is
+    /// the next atom's x (or the line's natural end).
+    pub(crate) width: Option<Pixels>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JustifyAtomKind {
+    Glyph(char),
+    Formula,
+}
+
+impl JustifyAtom {
+    pub(crate) fn glyph(ch: char, x: Pixels) -> Self {
+        Self {
+            kind: JustifyAtomKind::Glyph(ch),
+            x,
+            width: None,
+        }
+    }
+
+    pub(crate) fn formula(x: Pixels, width: Pixels) -> Self {
+        Self {
+            kind: JustifyAtomKind::Formula,
+            x,
+            width: Some(width),
+        }
+    }
+
+    fn is_space(self) -> bool {
+        matches!(self.kind, JustifyAtomKind::Glyph(ch) if ch.is_whitespace())
+    }
+
+    fn atom_kind(self) -> AtomKind {
+        match self.kind {
+            JustifyAtomKind::Glyph(ch) => AtomKind::Glyph(glyph_kind(ch)),
+            JustifyAtomKind::Formula => AtomKind::Formula,
+        }
+    }
 }
 
 /// Justification geometry for all visual lines of one `WrappedLine`.
@@ -70,12 +111,18 @@ enum GlyphKind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomKind {
+    Glyph(GlyphKind),
+    Formula,
+}
+
 /// Pure planning function. `lines` are the visual lines in order; each entry
 /// holds the line's glyphs (x relative to the line start) and the natural full
 /// line width (including trailing whitespace). Only all but the last visual line
 /// are candidates for justification.
 pub(crate) fn plan_justification(
-    lines: &[(&[JustifyGlyph], Pixels)],
+    lines: &[(&[JustifyAtom], Pixels)],
     wrap_width: Pixels,
 ) -> JustifyPlan {
     let mut plan = JustifyPlan::default();
@@ -109,44 +156,53 @@ pub(crate) fn plan_justification(
     plan
 }
 
-/// Right edge of the last non-whitespace glyph; trailing spaces never extend it.
-fn line_content_end(glyphs: &[JustifyGlyph], natural_end: Pixels) -> Pixels {
-    let Some(last_visible) = glyphs.iter().rposition(|glyph| !is_space(glyph.ch)) else {
+/// Right edge of the last non-whitespace atom; trailing spaces never extend it.
+fn line_content_end(atoms: &[JustifyAtom], natural_end: Pixels) -> Pixels {
+    let Some(last_visible) = atoms.iter().rposition(|atom| !atom.is_space()) else {
         return Pixels::default();
     };
-    if last_visible + 1 < glyphs.len() {
-        glyphs[last_visible + 1].x
-    } else {
-        natural_end
+    match atoms[last_visible] {
+        JustifyAtom {
+            kind: JustifyAtomKind::Formula,
+            x,
+            width,
+        } => x + width.unwrap_or_default(),
+        _ => {
+            if last_visible + 1 < atoms.len() {
+                atoms[last_visible + 1].x
+            } else {
+                natural_end
+            }
+        }
     }
 }
 
 fn justify_line(
-    glyphs: &[JustifyGlyph],
+    atoms: &[JustifyAtom],
     natural_end: Pixels,
     wrap_width: Pixels,
 ) -> Option<(Pixels, Vec<Pixels>)> {
-    let last_visible = glyphs.iter().rposition(|glyph| !is_space(glyph.ch))?;
-    let content_end = line_content_end(glyphs, natural_end);
+    let last_visible = atoms.iter().rposition(|atom| !atom.is_space())?;
+    let content_end = line_content_end(atoms, natural_end);
     let slack = wrap_width - content_end;
     if slack <= Pixels::default() {
         return None;
     }
 
     let mut targets = Vec::new();
-    let mut previous: Option<GlyphKind> = None;
+    let mut previous: Option<AtomKind> = None;
     let mut seen_visible = false;
     let mut space_run = false;
 
-    for (index, glyph) in glyphs.iter().enumerate().take(last_visible + 1) {
-        if is_space(glyph.ch) {
+    for (index, atom) in atoms.iter().enumerate().take(last_visible + 1) {
+        if atom.is_space() {
             space_run = true;
             continue;
         }
-        let kind = glyph_kind(glyph.ch);
+        let kind = atom.atom_kind();
         if space_run {
             // Leading whitespace never creates a gap; whitespace after
-            // visible text is one word-space opportunity at the next word.
+            // visible text is one word-space opportunity at the next atom.
             if seen_visible {
                 targets.push(index);
             }
@@ -165,7 +221,7 @@ fn justify_line(
     }
 
     let share = slack / targets.len() as f32;
-    let mut extras = vec![Pixels::default(); glyphs.len()];
+    let mut extras = vec![Pixels::default(); atoms.len()];
     let mut passed = 0usize;
     for (index, extra) in extras.iter_mut().enumerate() {
         while passed < targets.len() && targets[passed] <= index {
@@ -180,10 +236,6 @@ fn justify_line(
     Some((end, extras))
 }
 
-fn is_space(ch: char) -> bool {
-    ch.is_whitespace()
-}
-
 fn glyph_kind(ch: char) -> GlyphKind {
     if is_cjk(ch) {
         GlyphKind::Cjk
@@ -194,12 +246,18 @@ fn glyph_kind(ch: char) -> GlyphKind {
     }
 }
 
-fn is_gap(left: GlyphKind, right: GlyphKind) -> bool {
+fn is_gap(left: AtomKind, right: AtomKind) -> bool {
     matches!(
         (left, right),
-        (GlyphKind::Cjk, GlyphKind::Cjk)
-            | (GlyphKind::Cjk, GlyphKind::Latin)
-            | (GlyphKind::Latin, GlyphKind::Cjk)
+        (AtomKind::Glyph(GlyphKind::Cjk), AtomKind::Glyph(GlyphKind::Cjk))
+            | (AtomKind::Glyph(GlyphKind::Cjk), AtomKind::Glyph(GlyphKind::Latin))
+            | (AtomKind::Glyph(GlyphKind::Latin), AtomKind::Glyph(GlyphKind::Cjk))
+            // A formula is a neutral word-like atom: adjacent CJK still
+            // distributes the line's slack on both sides of it. Space runs
+            // before/after a formula are handled as word spaces; formula to
+            // Latin and formula to formula never add a gap.
+            | (AtomKind::Glyph(GlyphKind::Cjk), AtomKind::Formula)
+            | (AtomKind::Formula, AtomKind::Glyph(GlyphKind::Cjk))
     )
 }
 
@@ -242,11 +300,15 @@ mod tests {
     use super::*;
     use crate::px;
 
-    fn glyphs(chars: &[(char, f32)]) -> Vec<JustifyGlyph> {
+    fn glyphs(chars: &[(char, f32)]) -> Vec<JustifyAtom> {
         chars
             .iter()
-            .map(|(ch, x)| JustifyGlyph { ch: *ch, x: px(*x) })
+            .map(|(ch, x)| JustifyAtom::glyph(*ch, px(*x)))
             .collect()
+    }
+
+    fn formula(x: f32, width: f32) -> JustifyAtom {
+        JustifyAtom::formula(px(x), px(width))
     }
 
     fn plan(chars: &[(char, f32)], natural_end: f32, width: f32) -> JustifyPlan {
@@ -396,5 +458,80 @@ mod tests {
         let plan = plan(&[('a', 0.0), (' ', 10.0)], 20.0, 80.0);
         assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0)]);
         assert_eq!(plan.line_ends, vec![px(20.0), px(10.0)]);
+    }
+
+    #[test]
+    fn formula_between_cjk_creates_gaps_on_both_sides() {
+        // 设$x$为: 设|formula and formula|为 are both stretchable; share 10px = 5+5.
+        let line = [
+            glyphs(&[('设', 0.0)])[0],
+            formula(10.0, 10.0),
+            glyphs(&[('为', 20.0)])[0],
+        ];
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(30.0)), (&tail, px(10.0))], px(40.0));
+        assert_eq!(plan.extra_before, vec![px(0.0), px(5.0), px(10.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(40.0), px(10.0)]);
+    }
+
+    #[test]
+    fn formula_adjacent_to_latin_adds_no_gap() {
+        // GPUI$x$: Latin|formula is not a stretchable gap.
+        let mut line = glyphs(&[('G', 0.0), ('P', 10.0), ('U', 20.0), ('I', 30.0)]);
+        line.push(formula(40.0, 10.0));
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(50.0)), (&tail, px(10.0))], px(100.0));
+        assert_eq!(
+            plan.extra_before,
+            vec![px(0.0), px(0.0), px(0.0), px(0.0), px(0.0), px(0.0)]
+        );
+        assert_eq!(plan.line_ends, vec![px(50.0), px(10.0)]);
+    }
+
+    #[test]
+    fn spaces_around_a_formula_are_word_space_gaps() {
+        // 设 $x$ 为: one word-space target before the formula and one before 为.
+        let line = [
+            glyphs(&[('设', 0.0)])[0],
+            glyphs(&[(' ', 10.0)])[0],
+            formula(20.0, 10.0),
+            glyphs(&[(' ', 30.0)])[0],
+            glyphs(&[('为', 40.0)])[0],
+        ];
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(50.0)), (&tail, px(10.0))], px(60.0));
+        assert_eq!(
+            plan.extra_before,
+            vec![px(0.0), px(0.0), px(5.0), px(5.0), px(10.0), px(0.0)]
+        );
+        assert_eq!(plan.line_ends, vec![px(60.0), px(10.0)]);
+    }
+
+    #[test]
+    fn consecutive_formulas_have_no_gap_between_them() {
+        let line = [formula(0.0, 10.0), formula(10.0, 10.0)];
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(20.0)), (&tail, px(10.0))], px(40.0));
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(20.0), px(10.0)]);
+    }
+
+    #[test]
+    fn trailing_space_after_a_formula_does_not_extend_line_end() {
+        // formula(20px) + trailing space: content ends at 20, natural end 30, wrap 25.
+        let line = [formula(0.0, 20.0), glyphs(&[(' ', 20.0)])[0]];
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(30.0)), (&tail, px(10.0))], px(25.0));
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(25.0), px(10.0)]);
+    }
+
+    #[test]
+    fn overfull_formula_is_not_compressed() {
+        let line = [formula(0.0, 30.0)];
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(30.0)), (&tail, px(10.0))], px(20.0));
+        assert_eq!(plan.extra_before, vec![px(0.0), px(0.0)]);
+        assert_eq!(plan.line_ends, vec![px(30.0), px(10.0)]);
     }
 }
