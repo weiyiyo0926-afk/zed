@@ -643,6 +643,10 @@ pub(crate) struct LineLayoutCache {
     previous_frame: Mutex<FrameCache>,
     current_frame: RwLock<FrameCache>,
     platform_text_system: Arc<dyn PlatformTextSystem>,
+    /// Test-only count of actual platform shaping misses. Width changes are
+    /// expected to re-wrap and re-justify without changing this number.
+    #[cfg(test)]
+    shape_misses: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -665,7 +669,14 @@ impl LineLayoutCache {
             previous_frame: Mutex::default(),
             current_frame: RwLock::default(),
             platform_text_system,
+            #[cfg(test)]
+            shape_misses: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_misses(&self) -> usize {
+        self.shape_misses.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn layout_index(&self) -> LineLayoutIndex {
@@ -820,6 +831,9 @@ impl LineLayoutCache {
             let mut layout = self
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
+            #[cfg(test)]
+            self.shape_misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
             if let Some(force_width) = force_width {
                 let mut glyph_pos = 0;

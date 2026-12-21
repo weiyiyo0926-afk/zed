@@ -347,6 +347,11 @@ impl WindowTextSystem {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shape_misses(&self) -> usize {
+        self.line_layout_cache.shape_misses()
+    }
+
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
         self.line_layout_cache.layout_index()
     }

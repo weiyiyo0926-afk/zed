@@ -19,7 +19,10 @@ use std::{
 
 use smallvec::SmallVec;
 
-use crate::{Bounds, Pixels, Point, SharedString, Size, TextAlign, TextRun, point, px, size};
+use crate::{
+    App, Bounds, Corners, Hsla, Pixels, Point, RenderImage, SharedString, Size, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, point, px, size,
+};
 
 use super::justify::{JustifyAtom, JustifyPlan, plan_justification};
 use super::line_wrapper::LineWrapper;
@@ -162,6 +165,22 @@ impl fmt::Display for InlineLayoutError {
 
 impl std::error::Error for InlineLayoutError {}
 
+/// Read-only view of the current formula images. Keyed by content key and plain
+/// byte range, never by item index: rebuilding items can renumber them.
+pub trait InlineImages {
+    /// Current image for this formula key and plain byte range, if any.
+    fn image(&self, key: &InlineFormulaKey, byte_range: &Range<usize>) -> Option<Arc<RenderImage>>;
+}
+
+/// Missing images reported by [`InlineLayout::paint`]. The caller turns these
+/// formulas back into `$latex$` text and rebuilds the items.
+#[derive(Clone, Debug, Default)]
+pub struct InlinePaintResult {
+    /// Formulas whose images were not available; the caller rebuilds them as
+    /// Pending text instead of painting a stale image.
+    pub missing: SmallVec<[InlineFormulaRef; 2]>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RawAtom {
     kind: RawKind,
@@ -198,11 +217,8 @@ impl RawAtom {
 #[derive(Clone, Debug)]
 struct LineAtom {
     raw: RawAtom,
-    /// x/end relative to the visual line's left edge (natural, before justify).
+    /// x relative to the visual line's left edge (natural, before justify).
     x: Pixels,
-    end: Pixels,
-    /// Ordinal in this visual line's atom sequence (also the JustifyPlan index).
-    ordinal: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -299,12 +315,10 @@ impl InlineLayout {
                 } else {
                     let start_x = atom_slice[0].x;
                     let mut atoms = Vec::with_capacity(atom_slice.len());
-                    for (ordinal, raw) in atom_slice.iter().copied().enumerate() {
+                    for raw in atom_slice.iter().copied() {
                         atoms.push(LineAtom {
                             raw,
                             x: raw.x - start_x,
-                            end: raw.end - start_x,
-                            ordinal,
                         });
                     }
                     let natural_end = atom_slice.last().map_or(px(0.0), |atom| atom.end - start_x);
@@ -744,6 +758,112 @@ impl InlineLayout {
             .map(|rect| rect.bounds)
             .collect()
     }
+
+    /// Paint the paragraph and its formula images. Text and formulas are painted
+    /// in atom order; the caller paints selection/quote/flash overlays, with
+    /// formula boxes covered above their images. Missing images are returned so
+    /// the caller can turn those formulas back into `$latex$` text.
+    pub fn paint(
+        &self,
+        origin: Point<Pixels>,
+        align: TextAlign,
+        images: &dyn InlineImages,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> crate::Result<InlinePaintResult> {
+        let mut missing = SmallVec::new();
+        for (line_ix, line) in self.lines.iter().enumerate() {
+            let baseline_y = origin.y + line.top + line.baseline;
+            let shift = line.baseline - self.params.formula_baseline;
+            for ordinal in 0..line.atoms.len() {
+                let atom = &line.atoms[ordinal];
+                match atom.raw.kind {
+                    RawKind::Text {
+                        item,
+                        run_ix,
+                        glyph_ix,
+                        ..
+                    } => {
+                        let Some(shaped) = self.shaped.get(item).and_then(|item| item.as_ref())
+                        else {
+                            continue;
+                        };
+                        let Some(run) = shaped.layout.runs.get(run_ix) else {
+                            continue;
+                        };
+                        let Some(glyph) = run.glyphs.get(glyph_ix) else {
+                            continue;
+                        };
+                        let (color, underline, strikethrough) = decoration_for(shaped, glyph.index);
+                        let x = origin.x + self.atom_x(line_ix, ordinal, align);
+                        let baseline = point(x, baseline_y);
+                        if glyph.is_emoji {
+                            window.paint_emoji(
+                                baseline,
+                                run.font_id,
+                                glyph.id,
+                                shaped.layout.font_size,
+                            )?;
+                        } else {
+                            window.paint_glyph(
+                                baseline,
+                                run.font_id,
+                                glyph.id,
+                                shaped.layout.font_size,
+                                color,
+                            )?;
+                        }
+                        let right = origin.x + self.atom_right(line_ix, ordinal, align);
+                        if let Some(style) = underline {
+                            window.paint_underline(
+                                point(x, baseline_y + shaped.layout.descent * 0.618),
+                                right - x,
+                                &style,
+                            );
+                        }
+                        if let Some(style) = strikethrough {
+                            window.paint_strikethrough(
+                                point(x, baseline_y - shaped.layout.ascent * 0.25),
+                                right - x,
+                                &style,
+                            );
+                        }
+                    }
+                    RawKind::Formula {
+                        item,
+                        key,
+                        width,
+                        height,
+                        baseline,
+                        ..
+                    } => {
+                        let Some(formula) = self.items.get(item) else {
+                            continue;
+                        };
+                        let byte_range = match formula {
+                            InlineItem::Formula(item) => item.byte_range.clone(),
+                            _ => continue,
+                        };
+                        let x = origin.x + self.atom_x(line_ix, ordinal, align);
+                        let top =
+                            origin.y + line.top + self.params.formula_baseline - baseline + shift;
+                        if let Some(image) = images.image(&key, &byte_range) {
+                            window.paint_image(
+                                Bounds::new(point(x, top), size(width, height)),
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            )?;
+                        } else {
+                            missing.push(InlineFormulaRef { key, byte_range });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(InlinePaintResult { missing })
+    }
 }
 
 /// Right edge of a line's last visible atom; trailing spaces never extend it.
@@ -760,6 +880,27 @@ fn line_content_end(line: &Line) -> Pixels {
             .get(last_visible + 1)
             .map_or(line.natural_end, |next| next.x),
     }
+}
+
+fn decoration_for(
+    shaped: &ShapedLine,
+    index: usize,
+) -> (Hsla, Option<UnderlineStyle>, Option<StrikethroughStyle>) {
+    let mut end = 0usize;
+    for run in &shaped.decoration_runs {
+        end += run.len as usize;
+        if index < end {
+            return (run.color, run.underline.clone(), run.strikethrough.clone());
+        }
+    }
+    (
+        shaped
+            .decoration_runs
+            .last()
+            .map_or(Hsla::default(), |run| run.color),
+        None,
+        None,
+    )
 }
 
 struct Segment {
@@ -1392,6 +1533,49 @@ mod tests {
             "Justify computes the shared plan"
         );
         drop(cx);
+    }
+
+    #[test]
+    fn width_changes_do_not_reshape_text_items() {
+        let (cx, ts) = system();
+        let items = vec![
+            text_item(0, "设"),
+            formula_item(3, 3, 40.0, 10.0, 7.0),
+            text_item(6, "为"),
+        ];
+        let before = ts.shape_misses();
+        let wide = build(&ts, items.clone(), 500.0);
+        let first_shapes = ts.shape_misses() - before;
+        assert!(first_shapes >= 2, "both text items should shape once");
+        let _narrow = build(&ts, items.clone(), 55.0);
+        let _medium = build(&ts, items.clone(), 80.0);
+        assert_eq!(
+            ts.shape_misses() - before,
+            first_shapes,
+            "width changes must only re-wrap/re-justify, never re-shape"
+        );
+        let narrow_again = build(&ts, items, 55.0);
+        let wide_again = build(&ts, items_placeholder(), 500.0);
+        assert!(Arc::ptr_eq(
+            &wide.shaped[0].as_ref().expect("wide text").layout,
+            &wide_again.shaped[0]
+                .as_ref()
+                .expect("wide text again")
+                .layout
+        ));
+        assert!(Arc::ptr_eq(
+            &narrow_again.shaped[0].as_ref().expect("narrow text").layout,
+            &wide.shaped[0].as_ref().expect("wide text").layout
+        ));
+        drop(cx);
+    }
+
+    fn items_placeholder() -> Vec<InlineItem> {
+        vec![
+            text_item(0, "设"),
+            formula_item(3, 3, 40.0, 10.0, 7.0),
+            text_item(6, "为"),
+        ]
     }
 
     #[test]
