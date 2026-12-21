@@ -21,12 +21,33 @@ pub(crate) struct JustifyGlyph {
 /// Justification geometry for all visual lines of one `WrappedLine`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JustifyPlan {
-    /// Extra advance before each glyph of the unwrapped layout, in glyph order.
+    /// Cumulative extra advance before each glyph of the unwrapped layout, in
+    /// glyph order, relative to the start of that visual line.
     pub(crate) extra_before: Vec<Pixels>,
     /// Right edge of every visual line, relative to its left edge.
     pub(crate) line_ends: Vec<Pixels>,
     /// Largest line right edge; used for paint bounds.
     pub(crate) max_line_end: Pixels,
+}
+
+impl JustifyPlan {
+    /// The single source of glyph x for justification. Painting, hit testing
+    /// and `position_for_index` all call this with the original shaped x, the
+    /// original x at the start of the visual line, and the glyph's ordinal.
+    /// The result is relative to the line's left edge.
+    pub(crate) fn glyph_x(
+        &self,
+        glyph_original_x: Pixels,
+        line_start_original_x: Pixels,
+        ordinal: usize,
+    ) -> Pixels {
+        glyph_original_x - line_start_original_x
+            + self
+                .extra_before
+                .get(ordinal)
+                .copied()
+                .unwrap_or(Pixels::ZERO)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +74,7 @@ pub(crate) fn plan_justification(
         let mut end = *natural_end;
 
         if !is_last && wrap_width > Pixels::default() {
-            if let Some((end_x, extras)) =
-                justify_line(glyphs, *natural_end, wrap_width)
-            {
+            if let Some((end_x, extras)) = justify_line(glyphs, *natural_end, wrap_width) {
                 extra_before = extras;
                 end = end_x;
             }
@@ -215,7 +234,17 @@ mod tests {
     #[test]
     fn english_lines_expand_only_at_word_spaces() {
         // "ab cd": a=0, b=10, space=20, c=30, d=40; width 60 -> 10px slack.
-        let plan = plan(&[('a', 0.0), ('b', 10.0), (' ', 20.0), ('c', 30.0), ('d', 40.0)], 50.0, 60.0);
+        let plan = plan(
+            &[
+                ('a', 0.0),
+                ('b', 10.0),
+                (' ', 20.0),
+                ('c', 30.0),
+                ('d', 40.0),
+            ],
+            50.0,
+            60.0,
+        );
         assert_eq!(
             plan.extra_before,
             vec![px(0.0), px(0.0), px(0.0), px(10.0), px(10.0), px(0.0)]
@@ -227,7 +256,20 @@ mod tests {
     fn chinese_lines_expand_between_characters() {
         // 使(0) 用(10) G(20) P(30) U(40) I(50) 框(60) 架(70), width 80.
         // Gaps: 使|用, 用|G, I|框, 框|架. Slack = 10.
-        let plan = plan(&[('使', 0.0), ('用', 10.0), ('G', 20.0), ('P', 30.0), ('U', 40.0), ('I', 50.0), ('框', 60.0), ('架', 70.0)], 80.0, 90.0);
+        let plan = plan(
+            &[
+                ('使', 0.0),
+                ('用', 10.0),
+                ('G', 20.0),
+                ('P', 30.0),
+                ('U', 40.0),
+                ('I', 50.0),
+                ('框', 60.0),
+                ('架', 70.0),
+            ],
+            80.0,
+            90.0,
+        );
         assert_eq!(
             plan.extra_before,
             vec![
@@ -250,10 +292,7 @@ mod tests {
         // "G框I": G|框 (Latin->CJK) and 框|I (CJK->Latin) are both gaps;
         // the Latin letters themselves add no internal gap.
         let plan = plan(&[('G', 0.0), ('框', 10.0), ('I', 20.0)], 30.0, 40.0);
-        assert_eq!(
-            plan.extra_before,
-            vec![px(0.0), px(5.0), px(10.0), px(0.0)]
-        );
+        assert_eq!(plan.extra_before, vec![px(0.0), px(5.0), px(10.0), px(0.0)]);
         assert_eq!(plan.line_ends, vec![px(40.0), px(10.0)]);
     }
 
@@ -266,7 +305,10 @@ mod tests {
         // First line: the gap before "c" (index 3) gets the 30px slack; the
         // second (last) line keeps its natural positions.
         assert_eq!(plan.extra_before[3], px(30.0));
-        assert_eq!(&plan.extra_before[4..], &[px(0.0), px(0.0), px(0.0), px(0.0)]);
+        assert_eq!(
+            &plan.extra_before[4..],
+            &[px(0.0), px(0.0), px(0.0), px(0.0)]
+        );
     }
 
     #[test]

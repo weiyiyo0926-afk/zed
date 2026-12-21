@@ -280,11 +280,7 @@ fn compute_justification(
     let mut flat = Vec::new();
     for run in &layout.runs {
         for glyph in &run.glyphs {
-            flat.push((
-                glyph_char(text, glyph.index),
-                glyph.index,
-                glyph.position.x,
-            ));
+            flat.push((glyph_char(text, glyph.index), glyph.index, glyph.position.x));
         }
     }
 
@@ -444,13 +440,9 @@ impl WrappedLineLayout {
 
         let mut result = start_index;
         for ordinal in start_ordinal..end_ordinal {
-            let x = positions[ordinal].1 - line_start_x
-                + self
-                    .justify
-                    .extra_before
-                    .get(ordinal)
-                    .copied()
-                    .unwrap_or(Pixels::ZERO);
+            let x = self
+                .justify
+                .glyph_x(positions[ordinal].1, line_start_x, ordinal);
             if x <= position.x {
                 result = positions[ordinal].0;
             } else {
@@ -503,13 +495,7 @@ impl WrappedLineLayout {
             for ordinal in start_ordinal..end_ordinal {
                 let (glyph_index, glyph_x) = positions[ordinal];
                 if glyph_index >= index {
-                    x = glyph_x - line_start_x
-                        + self
-                            .justify
-                            .extra_before
-                            .get(ordinal)
-                            .copied()
-                            .unwrap_or(Pixels::ZERO);
+                    x = self.justify.glyph_x(glyph_x, line_start_x, ordinal);
                     break;
                 }
             }
@@ -963,5 +949,34 @@ mod tests {
             justified
         );
         assert_eq!(line.position_for_index(0, px(20.0)).unwrap().x, px(0.0));
+
+        // The painter computes each glyph's x from JustifyPlan::glyph_x. For every
+        // glyph on the first visual line, that painted x must equal the x that
+        // `position_for_index` reports for the same glyph (the geometry used by
+        // selection/highlight). This catches double-applied cumulative offsets.
+        let mut flat = Vec::new();
+        for run in &line.unwrapped_layout.runs {
+            for glyph in &run.glyphs {
+                flat.push((glyph.index, glyph.position.x));
+            }
+        }
+        let first_line_end = line
+            .wrap_boundaries
+            .first()
+            .map(|boundary| boundary_ordinal(&line.unwrapped_layout, boundary))
+            .unwrap_or(flat.len());
+        let line_start = flat[0].1;
+        for ordinal in 0..first_line_end {
+            let (glyph_index, glyph_x) = flat[ordinal];
+            let painted_x = line.justify.glyph_x(glyph_x, line_start, ordinal);
+            let selected_x = line
+                .position_for_index_with_align(glyph_index, px(20.0), TextAlign::Justify)
+                .expect("position of a first-line glyph")
+                .x;
+            assert_eq!(
+                painted_x, selected_x,
+                "painted x and position_for_index disagree for glyph ordinal {ordinal} (byte {glyph_index})"
+            );
+        }
     }
 }
