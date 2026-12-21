@@ -1,5 +1,6 @@
 mod font_fallbacks;
 mod font_features;
+mod inline_layout;
 mod justify;
 mod line;
 mod line_layout;
@@ -7,6 +8,7 @@ mod line_wrapper;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
+pub use inline_layout::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
