@@ -31,14 +31,16 @@ pub(crate) struct JustifyPlan {
 }
 
 impl JustifyPlan {
-    /// The single source of glyph x for justification. Painting, hit testing
-    /// and `position_for_index` all call this with the original shaped x, the
-    /// original x at the start of the visual line, and the glyph's ordinal.
-    /// The result is relative to the line's left edge.
+    /// The single source of glyph x for justification, relative to the visual
+    /// line's left edge: natural shaped x - the x of the first glyph in the
+    /// line + the cumulative extra before this glyph. Paint adds the line
+    /// origin; hit testing and `position_for_index` work relative to the line
+    /// (their caller adds the same origin), so both compute the identical
+    /// floating-point value in the identical order.
     pub(crate) fn glyph_x(
         &self,
-        glyph_original_x: Pixels,
         line_start_original_x: Pixels,
+        glyph_original_x: Pixels,
         ordinal: usize,
     ) -> Pixels {
         glyph_original_x - line_start_original_x
@@ -47,6 +49,17 @@ impl JustifyPlan {
                 .get(ordinal)
                 .copied()
                 .unwrap_or(Pixels::ZERO)
+    }
+
+    /// Absolute right edge of one visual line. Both painting functions and the
+    /// tests use this instead of re-deriving the line width.
+    pub(crate) fn line_end(
+        &self,
+        line_origin_x: Pixels,
+        line_ix: usize,
+        fallback: Pixels,
+    ) -> Pixels {
+        line_origin_x + self.line_ends.get(line_ix).copied().unwrap_or(fallback)
     }
 }
 
@@ -294,6 +307,31 @@ mod tests {
         let plan = plan(&[('G', 0.0), ('框', 10.0), ('I', 20.0)], 30.0, 40.0);
         assert_eq!(plan.extra_before, vec![px(0.0), px(5.0), px(10.0), px(0.0)]);
         assert_eq!(plan.line_ends, vec![px(40.0), px(10.0)]);
+    }
+
+    #[test]
+    fn paint_line_end_and_glyph_x_are_consistent() {
+        // "ab cd" length 50, wrap width 60: the 10px slack goes before "c";
+        // the final "d" is at 40 + 10 = 50 and ends at the wrap width 60.
+        let line = glyphs(&[
+            ('a', 0.0),
+            ('b', 10.0),
+            (' ', 20.0),
+            ('c', 30.0),
+            ('d', 40.0),
+        ]);
+        let tail = glyphs(&[('x', 0.0)]);
+        let plan = plan_justification(&[(&line, px(50.0)), (&tail, px(10.0))], px(60.0));
+        let origin = px(17.0);
+        assert_eq!(
+            origin + plan.glyph_x(px(0.0), px(40.0), 4),
+            origin + px(50.0)
+        );
+        // Both paint functions close backgrounds/underlines at this edge.
+        assert_eq!(
+            plan.line_end(origin, 0, plan.max_line_end),
+            origin + px(60.0)
+        );
     }
 
     #[test]

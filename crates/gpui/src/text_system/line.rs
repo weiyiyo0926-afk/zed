@@ -252,12 +252,7 @@ fn paint_line(
                     // cumulative extra_before on top of an incrementing origin.
                     if is_wrap {
                         wraps.next();
-                        let line_end_x = line_origin_x
-                            + plan
-                                .line_ends
-                                .get(line_ix)
-                                .copied()
-                                .unwrap_or(plan.max_line_end);
+                        let line_end_x = plan.line_end(line_origin_x, line_ix, plan.max_line_end);
                         if let Some((underline_origin, underline_style)) =
                             current_underline.as_mut()
                         {
@@ -310,7 +305,7 @@ fn paint_line(
                         );
                     }
                     glyph_origin.x = line_origin_x
-                        + plan.glyph_x(glyph.position.x, line_start_original_x, glyph_ordinal);
+                        + plan.glyph_x(line_start_original_x, glyph.position.x, glyph_ordinal);
                     glyph_ordinal += 1;
                     prev_glyph_position = glyph.position;
                 } else {
@@ -559,12 +554,7 @@ fn paint_line_background(
                 if let Some(plan) = justify {
                     if is_wrap {
                         wraps.next();
-                        let line_end_x = line_origin_x
-                            + plan
-                                .line_ends
-                                .get(line_ix)
-                                .copied()
-                                .unwrap_or(plan.max_line_end);
+                        let line_end_x = plan.line_end(line_origin_x, line_ix, plan.max_line_end);
                         if let Some((background_origin, background_color)) =
                             current_background.as_mut()
                         {
@@ -605,7 +595,7 @@ fn paint_line_background(
                         );
                     }
                     glyph_origin.x = line_origin_x
-                        + plan.glyph_x(glyph.position.x, line_start_original_x, glyph_ordinal);
+                        + plan.glyph_x(line_start_original_x, glyph.position.x, glyph_ordinal);
                     glyph_ordinal += 1;
                     prev_glyph_position = glyph.position;
                 } else {

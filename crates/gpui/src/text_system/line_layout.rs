@@ -442,7 +442,7 @@ impl WrappedLineLayout {
         for ordinal in start_ordinal..end_ordinal {
             let x = self
                 .justify
-                .glyph_x(positions[ordinal].1, line_start_x, ordinal);
+                .glyph_x(line_start_x, positions[ordinal].1, ordinal);
             if x <= position.x {
                 result = positions[ordinal].0;
             } else {
@@ -495,7 +495,7 @@ impl WrappedLineLayout {
             for ordinal in start_ordinal..end_ordinal {
                 let (glyph_index, glyph_x) = positions[ordinal];
                 if glyph_index >= index {
-                    x = self.justify.glyph_x(glyph_x, line_start_x, ordinal);
+                    x = self.justify.glyph_x(line_start_x, glyph_x, ordinal);
                     break;
                 }
             }
@@ -966,17 +966,30 @@ mod tests {
             .map(|boundary| boundary_ordinal(&line.unwrapped_layout, boundary))
             .unwrap_or(flat.len());
         let line_start = flat[0].1;
+        let line_origin = px(17.0);
         for ordinal in 0..first_line_end {
             let (glyph_index, glyph_x) = flat[ordinal];
-            let painted_x = line.justify.glyph_x(glyph_x, line_start, ordinal);
-            let selected_x = line
-                .position_for_index_with_align(glyph_index, px(20.0), TextAlign::Justify)
-                .expect("position of a first-line glyph")
-                .x;
+            // This is the exact function the painter calls with the real line
+            // origin; position_for_index returns the same x relative to the line,
+            // so adding the line origin must give the painted x.
+            let painted_x = line_origin + line.justify.glyph_x(line_start, glyph_x, ordinal);
+            let selected_x = line_origin
+                + line
+                    .position_for_index_with_align(glyph_index, px(20.0), TextAlign::Justify)
+                    .expect("position of a first-line glyph")
+                    .x;
             assert_eq!(
                 painted_x, selected_x,
                 "painted x and position_for_index disagree for glyph ordinal {ordinal} (byte {glyph_index})"
             );
         }
+        // The first visual line is stretched exactly to the wrap width; the
+        // painter and marks both take their right edge from this value.
+        assert_eq!(
+            line.justify
+                .line_end(line_origin, 0, line.justify.max_line_end),
+            line_origin + px(80.0),
+            "the justified visual line must end at wrap_width"
+        );
     }
 }
