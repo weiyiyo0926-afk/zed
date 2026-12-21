@@ -142,7 +142,7 @@ impl WrappedLine {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
         };
-        let justify = (align == TextAlign::Justify).then_some(&self.layout.justify);
+        let justify = (align == TextAlign::Justify).then_some(self.layout.justification());
 
         paint_line(
             origin,
@@ -174,7 +174,7 @@ impl WrappedLine {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
         };
-        let justify = (align == TextAlign::Justify).then_some(&self.layout.justify);
+        let justify = (align == TextAlign::Justify).then_some(self.layout.justification());
 
         paint_line_background(
             origin,

@@ -8,7 +8,7 @@ use std::{
     borrow::Borrow,
     hash::{Hash, Hasher},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use super::LineWrapper;
@@ -236,10 +236,18 @@ pub struct WrappedLineLayout {
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
 
-    /// Justification geometry for every visual line. Computed for every shaped
-    /// line so a `Left` layout that is later painted with `Justify` reuses the
-    /// same cached geometry instead of hitting a cache entry without offsets.
-    pub(crate) justify: JustifyPlan,
+    /// The shaped text, kept so justification can be computed lazily on first use
+    /// without re-shaping.
+    text: SharedString,
+
+    /// Shaped glyph positions and per-visual-line ordinal ranges, built once here so
+    /// painting/highlighting never reallocate them.
+    glyph_positions: Vec<(usize, Pixels)>,
+    line_ranges: SmallVec<[(usize, usize); 1]>,
+
+    /// Justification geometry for every visual line. Computed on first Justify paint or
+    /// hit test; a Left layout sharing the cache pays nothing until it is justified.
+    justify: OnceLock<JustifyPlan>,
 }
 
 /// A boundary at which a line was wrapped
@@ -249,6 +257,33 @@ pub struct WrapBoundary {
     pub run_ix: usize,
     /// The index of the glyph just before the line was wrapped
     pub glyph_ix: usize,
+}
+
+fn build_glyph_positions(layout: &LineLayout) -> Vec<(usize, Pixels)> {
+    let mut positions = Vec::new();
+    for run in &layout.runs {
+        for glyph in &run.glyphs {
+            positions.push((glyph.index, glyph.position.x));
+        }
+    }
+    positions
+}
+
+fn build_line_ranges(
+    layout: &LineLayout,
+    wrap_boundaries: &[WrapBoundary],
+) -> SmallVec<[(usize, usize); 1]> {
+    let mut starts: SmallVec<[usize; 1]> = SmallVec::with_capacity(wrap_boundaries.len() + 1);
+    starts.push(0usize);
+    let total_glyphs: usize = layout.runs.iter().map(|run| run.glyphs.len()).sum();
+    let mut ends: SmallVec<[usize; 1]> = SmallVec::with_capacity(wrap_boundaries.len() + 1);
+    for boundary in wrap_boundaries {
+        let ordinal = boundary_ordinal(layout, boundary);
+        ends.push(ordinal);
+        starts.push(ordinal);
+    }
+    ends.push(total_glyphs);
+    starts.into_iter().zip(ends).collect()
 }
 
 fn boundary_ordinal(layout: &LineLayout, boundary: &WrapBoundary) -> usize {
@@ -367,33 +402,24 @@ impl WrappedLineLayout {
         &self.unwrapped_layout.runs
     }
 
-    fn glyph_positions(&self) -> Vec<(usize, Pixels)> {
-        let mut positions = Vec::new();
-        for run in &self.unwrapped_layout.runs {
-            for glyph in &run.glyphs {
-                positions.push((glyph.index, glyph.position.x));
-            }
-        }
-        positions
+    fn glyph_positions(&self) -> &[(usize, Pixels)] {
+        &self.glyph_positions
     }
 
-    fn line_ordinal_ranges(&self) -> Vec<(usize, usize)> {
-        let mut starts = Vec::with_capacity(self.wrap_boundaries.len() + 1);
-        starts.push(0);
-        let total_glyphs: usize = self
-            .unwrapped_layout
-            .runs
-            .iter()
-            .map(|run| run.glyphs.len())
-            .sum();
-        let mut ends = Vec::with_capacity(self.wrap_boundaries.len() + 1);
-        for boundary in &self.wrap_boundaries {
-            let ordinal = boundary_ordinal(&self.unwrapped_layout, boundary);
-            ends.push(ordinal);
-            starts.push(ordinal);
-        }
-        ends.push(total_glyphs);
-        starts.into_iter().zip(ends).collect()
+    fn line_ordinal_ranges(&self) -> &[(usize, usize)] {
+        &self.line_ranges
+    }
+
+    /// Justification geometry for this wrapped line, computed once on first use.
+    pub(crate) fn justification(&self) -> &JustifyPlan {
+        self.justify.get_or_init(|| {
+            compute_justification(
+                self.text.as_ref(),
+                &self.unwrapped_layout,
+                &self.wrap_boundaries,
+                self.wrap_width,
+            )
+        })
     }
 
     /// Index for a mouse position when the layout is drawn with `align`.
@@ -425,7 +451,7 @@ impl WrappedLineLayout {
             .get(start_ordinal)
             .map_or(Pixels::ZERO, |(_, x)| *x);
         let end_x = self
-            .justify
+            .justification()
             .line_ends
             .get(wrapped_line_ix)
             .copied()
@@ -441,7 +467,7 @@ impl WrappedLineLayout {
         let mut result = start_index;
         for ordinal in start_ordinal..end_ordinal {
             let x = self
-                .justify
+                .justification()
                 .glyph_x(line_start_x, positions[ordinal].1, ordinal);
             if x <= position.x {
                 result = positions[ordinal].0;
@@ -479,7 +505,7 @@ impl WrappedLineLayout {
             }
 
             let line_end_x = self
-                .justify
+                .justification()
                 .line_ends
                 .get(line_ix)
                 .copied()
@@ -495,7 +521,7 @@ impl WrappedLineLayout {
             for ordinal in start_ordinal..end_ordinal {
                 let (glyph_index, glyph_x) = positions[ordinal];
                 if glyph_index >= index {
-                    x = self.justify.glyph_x(line_start_x, glyph_x, ordinal);
+                    x = self.justification().glyph_x(line_start_x, glyph_x, ordinal);
                     break;
                 }
             }
@@ -734,17 +760,16 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
-            let justify = compute_justification(
-                text.as_ref(),
-                &unwrapped_layout,
-                &wrap_boundaries,
-                wrap_width,
-            );
+            let glyph_positions = build_glyph_positions(&unwrapped_layout);
+            let line_ranges = build_line_ranges(&unwrapped_layout, &wrap_boundaries);
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
-                justify,
+                text: text.clone(),
+                glyph_positions,
+                line_ranges,
+                justify: OnceLock::new(),
             });
             let key = Arc::new(CacheKey {
                 text,
@@ -933,7 +958,10 @@ mod tests {
         // The wrapped line is shaped once; the same cached geometry must
         // provide the natural (Left) positions and the justified offsets.
         assert!(
-            line.justify.extra_before.iter().any(|x| *x > px(0.0)),
+            line.justification()
+                .extra_before
+                .iter()
+                .any(|x| *x > px(0.0)),
             "the CJK line should have justification gaps"
         );
         let natural = line
@@ -972,7 +1000,8 @@ mod tests {
             // This is the exact function the painter calls with the real line
             // origin; position_for_index returns the same x relative to the line,
             // so adding the line origin must give the painted x.
-            let painted_x = line_origin + line.justify.glyph_x(line_start, glyph_x, ordinal);
+            let painted_x =
+                line_origin + line.justification().glyph_x(line_start, glyph_x, ordinal);
             let selected_x = line_origin
                 + line
                     .position_for_index_with_align(glyph_index, px(20.0), TextAlign::Justify)
@@ -986,8 +1015,8 @@ mod tests {
         // The first visual line is stretched exactly to the wrap width; the
         // painter and marks both take their right edge from this value.
         assert_eq!(
-            line.justify
-                .line_end(line_origin, 0, line.justify.max_line_end),
+            line.justification()
+                .line_end(line_origin, 0, line.justification().max_line_end),
             line_origin + px(80.0),
             "the justified visual line must end at wrap_width"
         );
