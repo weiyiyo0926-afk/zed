@@ -232,6 +232,9 @@ struct Line {
     byte_end: usize,
     /// Index of this line's first atom in the concatenated JustifyPlan.
     plan_base: usize,
+    /// True for the last visual line before a hard break or the paragraph end. Such a
+    /// line keeps its natural spacing.
+    ends_segment: bool,
     atoms: Vec<LineAtom>,
 }
 
@@ -255,17 +258,32 @@ pub struct InlineLayout {
 pub struct InlineRangeRect {
     /// Selection/highlight rectangle in the caller's coordinate space.
     pub bounds: Bounds<Pixels>,
-    /// True for a whole formula box, false for a text glyph box.
+    /// True for a formula box, false for a run of text glyph boxes.
     pub formula: bool,
 }
 
 /// How a hit test position maps to a byte.
 #[derive(Clone, Copy, Debug)]
 pub struct InlineHit {
-    /// Plain byte the position maps to.
+    /// Plain byte the position maps to, as a selection end: the right half of a formula
+    /// box maps to the box's exclusive end.
     pub index: usize,
+    /// First plain byte of the glyph or formula box under the point; equal to `index` when
+    /// `inside` is false. Link clicks use it, because `index` on a box's right half already
+    /// belongs to whatever follows the box.
+    pub atom_start: usize,
     /// False when the point lies left/right of the line (used for drag clamping).
     pub inside: bool,
+}
+
+impl InlineHit {
+    fn outside(index: usize) -> Self {
+        Self {
+            index,
+            atom_start: index,
+            inside: false,
+        }
+    }
 }
 
 impl InlineLayout {
@@ -341,6 +359,7 @@ impl InlineLayout {
                     byte_start,
                     byte_end,
                     plan_base: 0,
+                    ends_segment: range_ix == last_range,
                     atoms: line_atoms,
                 });
             }
@@ -354,6 +373,7 @@ impl InlineLayout {
                 byte_start: 0,
                 byte_end: plain_len,
                 plan_base: 0,
+                ends_segment: true,
                 atoms: Vec::new(),
             });
         }
@@ -413,25 +433,32 @@ impl InlineLayout {
     /// read x through the same plan.
     fn plan(&self) -> &JustifyPlan {
         self.plan.get_or_init(|| {
-            let mut line_atoms: Vec<Vec<JustifyAtom>> = Vec::with_capacity(self.lines.len());
-            let mut natural_ends: Vec<Pixels> = Vec::with_capacity(self.lines.len());
-            for line in &self.lines {
-                let mut atoms = Vec::with_capacity(line.atoms.len());
-                for atom in &line.atoms {
-                    atoms.push(match atom.raw.kind {
-                        RawKind::Text { ch, .. } => JustifyAtom::glyph(ch, atom.x),
-                        RawKind::Formula { width, .. } => JustifyAtom::formula(atom.x, width),
-                    });
-                }
-                line_atoms.push(atoms);
-                natural_ends.push(line.natural_end);
+            let mut plan = JustifyPlan::default();
+            // `plan_justification` leaves the last line it is given unstretched, so every
+            // hard segment is planned on its own.
+            for segment in self.lines.split_inclusive(|line| line.ends_segment) {
+                let line_atoms: Vec<Vec<JustifyAtom>> = segment
+                    .iter()
+                    .map(|line| {
+                        line.atoms
+                            .iter()
+                            .map(|atom| match atom.raw.kind {
+                                RawKind::Text { ch, .. } => JustifyAtom::glyph(ch, atom.x),
+                                RawKind::Formula { width, .. } => {
+                                    JustifyAtom::formula(atom.x, width)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let plan_lines: Vec<(&[JustifyAtom], Pixels)> = line_atoms
+                    .iter()
+                    .zip(segment)
+                    .map(|(atoms, line)| (atoms.as_slice(), line.natural_end))
+                    .collect();
+                plan.append(plan_justification(&plan_lines, self.params.wrap_width));
             }
-            let plan_lines: Vec<(&[JustifyAtom], Pixels)> = line_atoms
-                .iter()
-                .zip(natural_ends.iter())
-                .map(|(atoms, end)| (atoms.as_slice(), *end))
-                .collect();
-            plan_justification(&plan_lines, self.params.wrap_width)
+            plan
         })
     }
 
@@ -506,10 +533,7 @@ impl InlineLayout {
     ) -> InlineHit {
         let y = position.y - origin.y;
         if y < px(0.0) {
-            return InlineHit {
-                index: 0,
-                inside: false,
-            };
+            return InlineHit::outside(0);
         }
         let Some((line_ix, _)) = self
             .lines
@@ -517,25 +541,16 @@ impl InlineLayout {
             .enumerate()
             .find(|(_, line)| y <= line.top + line.height)
         else {
-            return InlineHit {
-                index: self.plain_len,
-                inside: false,
-            };
+            return InlineHit::outside(self.plain_len);
         };
         let line = &self.lines[line_ix];
         let x = position.x - origin.x;
         let line_end_x = self.line_end_x(line_ix, align);
         if x < px(0.0) {
-            return InlineHit {
-                index: line.byte_start,
-                inside: false,
-            };
+            return InlineHit::outside(line.byte_start);
         }
         if x >= line_end_x {
-            return InlineHit {
-                index: line.byte_end,
-                inside: false,
-            };
+            return InlineHit::outside(line.byte_end);
         }
         let mut last: Option<usize> = None;
         for ordinal in 0..line.atoms.len() {
@@ -548,6 +563,7 @@ impl InlineLayout {
         let Some(ordinal) = last else {
             return InlineHit {
                 index: line.byte_start,
+                atom_start: line.byte_start,
                 inside: true,
             };
         };
@@ -565,6 +581,7 @@ impl InlineLayout {
         };
         InlineHit {
             index,
+            atom_start: atom.raw.byte_start,
             inside: true,
         }
     }
@@ -621,53 +638,10 @@ impl InlineLayout {
         None
     }
 
-    /// The formula box under a layout point, if any. Used for link clicks on a
-    /// formula image: the byte mapping at the right half of a box is the box's
-    /// exclusive end, and the caller needs the box identity to open its link.
-    pub fn formula_at(
-        &self,
-        origin: Point<Pixels>,
-        position: Point<Pixels>,
-        align: TextAlign,
-    ) -> Option<InlineFormulaRef> {
-        let y = position.y - origin.y;
-        let line_ix = self
-            .lines
-            .iter()
-            .position(|line| y >= line.top && y < line.top + line.height)?;
-        let line = &self.lines[line_ix];
-        let x = position.x - origin.x;
-        let shift = line.baseline - self.params.formula_baseline;
-        for ordinal in 0..line.atoms.len() {
-            let atom = &line.atoms[ordinal];
-            if let RawKind::Formula {
-                item,
-                key,
-                width,
-                height,
-                baseline,
-            } = atom.raw.kind
-            {
-                let left = self.atom_x(line_ix, ordinal, align);
-                let top = self.params.formula_baseline - baseline + shift;
-                if x >= left
-                    && x < left + width
-                    && y >= line.top + top
-                    && y < line.top + top + height
-                {
-                    let byte_range = match self.items.get(item) {
-                        Some(InlineItem::Formula(item)) => item.byte_range.clone(),
-                        _ => continue,
-                    };
-                    return Some(InlineFormulaRef { key, byte_range });
-                }
-            }
-        }
-        None
-    }
-
-    /// Rectangles covering `range`: text runs and whole formula boxes. Text
-    /// rectangles use the glyph box; formula rectangles cover the complete box.
+    /// Rectangles covering `range`, left to right per line. Text rectangles use the glyph
+    /// box. A formula rectangle covers the complete box and at least the neighbouring text's
+    /// glyph box, so one selection reads as one band. Both kinds reach the next atom, which
+    /// closes the justification gaps.
     pub fn range_rects(
         &self,
         range: Range<usize>,
@@ -727,13 +701,14 @@ impl InlineLayout {
                         flush_run(&mut run_start, &mut out);
                         if range.start < atom.raw.byte_end && range.end > atom.raw.byte_start {
                             let x = self.atom_x(line_ix, ordinal, align);
-                            let formula_top = origin.y + line.top + self.params.formula_baseline
-                                - baseline
-                                + shift;
+                            let right = self.atom_right(line_ix, ordinal, align).max(x + width);
+                            let box_top = origin.y + line.top + line.baseline - baseline;
+                            let top = box_top.min(text_top);
+                            let bottom = (box_top + height).max(text_top + text_height);
                             out.push(InlineRangeRect {
                                 bounds: Bounds::new(
-                                    point(origin.x + x, formula_top),
-                                    size(width, height),
+                                    point(origin.x + x, top),
+                                    size(right - x, bottom - top),
                                 ),
                                 formula: true,
                             });
@@ -744,19 +719,6 @@ impl InlineLayout {
             flush_run(&mut run_start, &mut out);
         }
         out
-    }
-
-    /// All selection/highlight rectangles (text and formula boxes) for the plan API.
-    pub fn range_rows(
-        &self,
-        range: Range<usize>,
-        origin: Point<Pixels>,
-        align: TextAlign,
-    ) -> SmallVec<[Bounds<Pixels>; 2]> {
-        self.range_rects(range, origin, align)
-            .into_iter()
-            .map(|rect| rect.bounds)
-            .collect()
     }
 
     /// Paint the paragraph and its formula images. Text and formulas are painted
@@ -980,6 +942,13 @@ fn validate_items(items: &[InlineItem]) -> Result<(), InlineLayoutError> {
     Ok(())
 }
 
+/// End of the cluster starting at `start`: the next cluster's start, or the text's end.
+/// `cluster_starts` is sorted and free of duplicates.
+fn cluster_end(cluster_starts: &[usize], start: usize, text_len: usize) -> usize {
+    let next = cluster_starts.partition_point(|candidate| *candidate <= start);
+    cluster_starts.get(next).copied().unwrap_or(text_len)
+}
+
 fn build_segments(items: &[InlineItem], shaped: &[Option<ShapedLine>]) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut atoms = Vec::new();
@@ -999,13 +968,19 @@ fn build_segments(items: &[InlineItem], shaped: &[Option<ShapedLine>]) -> Vec<Se
                     }
                 }
                 let item_end = cursor + shaped.layout.width;
+                // One glyph can spell several characters (an emoji sequence, a base with
+                // its combining marks): its bytes run up to the next cluster's start.
+                let mut cluster_starts: Vec<usize> =
+                    glyphs.iter().map(|(_, _, glyph)| glyph.index).collect();
+                cluster_starts.sort_unstable();
+                cluster_starts.dedup();
                 for (index, (run_ix, glyph_ix, glyph)) in glyphs.iter().enumerate() {
                     let ch = item
                         .text
                         .get(glyph.index..)
                         .and_then(|rest| rest.chars().next())
                         .unwrap_or('\u{FFFD}');
-                    let byte_start = item.byte_range.start + glyph.index;
+                    let cluster_end = cluster_end(&cluster_starts, glyph.index, item.text.len());
                     let x = cursor + glyph.position.x;
                     let end = glyphs
                         .get(index + 1)
@@ -1019,8 +994,8 @@ fn build_segments(items: &[InlineItem], shaped: &[Option<ShapedLine>]) -> Vec<Se
                         },
                         x,
                         end,
-                        byte_start,
-                        byte_end: byte_start + ch.len_utf8(),
+                        byte_start: item.byte_range.start + glyph.index,
+                        byte_end: item.byte_range.start + cluster_end,
                     });
                 }
                 cursor = item_end;
@@ -1275,8 +1250,9 @@ mod tests {
             .iter()
             .find(|rect| rect.formula)
             .expect("formula rect");
-        assert_eq!(formula.bounds.size.height, px(8.0));
-        assert!((f32::from(formula.bounds.origin.y) - 12.2).abs() < 0.01);
+        // The 8 px box sits inside the text's glyph box, which the rectangle keeps.
+        assert!((f32::from(formula.bounds.size.height) - 28.0 * 0.68).abs() < 0.01);
+        assert!((f32::from(formula.bounds.origin.y) - 28.0 * 0.16).abs() < 0.01);
         drop(cx);
     }
 
@@ -1349,6 +1325,78 @@ mod tests {
             .find(|rect| rect.formula)
             .expect("partial formula rect");
         assert_eq!(partial_formula.bounds.size.width, px(40.0));
+        drop(cx);
+    }
+
+    #[test]
+    fn the_right_half_of_a_formula_still_belongs_to_the_formula() {
+        let (cx, ts) = system();
+        // `$x$` directly followed by the text of a link that starts at byte 3.
+        let items = vec![formula_item(0, 3, 40.0, 12.0, 8.0), text_item(3, "link")];
+        let layout = build(&ts, items, 500.0);
+        let origin = point(px(0.0), px(0.0));
+        let hit = layout.index_for_position(origin, point(px(38.0), px(10.0)), TextAlign::Justify);
+        assert_eq!((hit.index, hit.atom_start, hit.inside), (3, 0, true));
+        let hit = layout.index_for_position(origin, point(px(41.0), px(10.0)), TextAlign::Justify);
+        assert_eq!((hit.index, hit.atom_start, hit.inside), (3, 3, true));
+        drop(cx);
+    }
+
+    #[test]
+    fn a_cluster_owns_every_byte_up_to_the_next_cluster() {
+        // "a❤️b": the heart glyph starts at byte 1 and also spells the 3-byte selector.
+        assert_eq!(cluster_end(&[0, 1, 7], 1, 8), 7);
+        // A trailing cluster runs to the end of the text, not to its first character's end.
+        assert_eq!(cluster_end(&[0, 1], 1, 7), 7);
+    }
+
+    #[test]
+    fn a_line_before_a_hard_break_keeps_its_natural_spacing() {
+        let (cx, ts) = system();
+        let first = "短行";
+        let long = "后面的文字足够长所以一定会换行";
+        let start = first.len() + 3;
+        let items = vec![
+            text_item(0, first),
+            formula_item(first.len(), 3, 20.0, 10.0, 7.0),
+            InlineItem::HardBreak {
+                byte_range: start..start + 1,
+            },
+            text_item(start + 1, long),
+        ];
+        let layout = build(&ts, items, 100.0);
+        assert!(layout.line_count() >= 3, "the second segment must wrap");
+        let origin = point(px(0.0), px(0.0));
+        for index in [0, 3, first.len(), start] {
+            assert_eq!(
+                layout.position_for_index(origin, index, TextAlign::Justify),
+                layout.position_for_index(origin, index, TextAlign::Left),
+                "byte {index} of the short line must not move"
+            );
+        }
+        // The wrapped line after the break is still stretched to the full width.
+        assert_eq!(layout.line_end_x(1, TextAlign::Justify), px(100.0));
+        drop(cx);
+    }
+
+    #[test]
+    fn a_selection_band_reaches_across_the_gap_after_a_formula() {
+        let (cx, ts) = system();
+        let items = vec![
+            text_item(0, "设"),
+            formula_item(3, 3, 20.0, 10.0, 7.0),
+            text_item(6, "为一段会换行的文字"),
+        ];
+        let layout = build(&ts, items, 90.0);
+        assert!(layout.line_count() >= 2);
+        let rects = layout.range_rects(0..9, point(px(0.0), px(0.0)), TextAlign::Justify);
+        assert_eq!(rects.len(), 3);
+        for pair in rects.windows(2) {
+            let right = pair[0].bounds.origin.x + pair[0].bounds.size.width;
+            assert!((right - pair[1].bounds.origin.x).abs() < px(0.01));
+            assert_eq!(pair[0].bounds.origin.y, pair[1].bounds.origin.y);
+            assert_eq!(pair[0].bounds.size.height, pair[1].bounds.size.height);
+        }
         drop(cx);
     }
 

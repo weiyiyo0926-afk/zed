@@ -92,6 +92,14 @@ impl JustifyPlan {
                 .unwrap_or(Pixels::ZERO)
     }
 
+    /// Append the plan of the lines that follow. `InlineLayout` plans every hard segment
+    /// on its own and joins them here.
+    pub(crate) fn append(&mut self, next: JustifyPlan) {
+        self.extra_before.extend(next.extra_before);
+        self.line_ends.extend(next.line_ends);
+        self.max_line_end = self.max_line_end.max(next.max_line_end);
+    }
+
     /// Absolute right edge of one visual line. Both painting functions and the
     /// tests use this instead of re-deriving the line width.
     pub(crate) fn line_end(
