@@ -249,7 +249,9 @@ impl WindowsPlatform {
                 let vsync_provider = VSyncProvider::new();
                 loop {
                     wait_while_vsync_paused();
+                    wait_for_vsync_demand();
                     vsync_provider.wait_for_vsync();
+                    take_vsync_demand();
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,

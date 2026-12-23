@@ -44,6 +44,67 @@ pub(crate) fn wait_while_vsync_paused() {
     }
 }
 
+/// Whether a window asked for a frame since the vsync thread last redrew the windows.
+/// Quiet: without a request the thread sleeps instead of waking every window 60 times a
+/// second; a window that becomes dirty or wants a next-frame callback asks for one.
+struct FrameDemand {
+    requested: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl FrameDemand {
+    const fn new() -> Self {
+        Self {
+            requested: std::sync::Mutex::new(true),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+
+    fn request(&self) {
+        if let Ok(mut requested) = self.requested.lock()
+            && !*requested
+        {
+            *requested = true;
+            self.wake.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if let Ok(mut requested) = self.requested.lock() {
+            while !*requested {
+                match self.wake.wait(requested) {
+                    Ok(next) => requested = next,
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    fn take(&self) {
+        if let Ok(mut requested) = self.requested.lock() {
+            *requested = false;
+        }
+    }
+}
+
+static VSYNC_DEMAND: FrameDemand = FrameDemand::new();
+
+/// Ask the vsync thread to redraw the windows at the next vsync.
+pub(crate) fn request_vsync() {
+    VSYNC_DEMAND.request();
+}
+
+/// Block the calling (VSyncProvider) thread until a window asks for a frame.
+pub(crate) fn wait_for_vsync_demand() {
+    VSYNC_DEMAND.wait();
+}
+
+/// Consume the request right before the windows are invalidated; a request made after
+/// this point is served by the next vsync.
+pub(crate) fn take_vsync_demand() {
+    VSYNC_DEMAND.take();
+}
+
 static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
     let mut frequency = 0;
     // On systems that run Windows XP or later, the function will always succeed and
@@ -111,4 +172,35 @@ fn get_dwm_interval() -> Result<Duration> {
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
     let ticks_per_microsecond = ticks_per_second / 1_000_000;
     Duration::from_micros(counts / ticks_per_microsecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vsync_thread_sleeps_until_a_window_asks_for_a_frame() {
+        let demand: &'static FrameDemand = Box::leak(Box::new(FrameDemand::new()));
+        // A new provider starts with one request, so the first windows get drawn.
+        demand.wait();
+        demand.take();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            demand.wait();
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the thread must wait while nothing asked for a frame"
+        );
+        demand.request();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a request wakes the thread");
+        waiter.join().unwrap();
+        // The request stays until the thread consumes it, so one made during the vsync
+        // wait is not lost.
+        demand.wait();
+        demand.take();
+    }
 }

@@ -84,6 +84,11 @@ pub(crate) use windows::*;
 #[cfg(target_os = "windows")]
 pub use windows::set_vsync_paused;
 
+/// Ask the platform for a frame at the next vsync. Only Windows paces its vsync thread on
+/// demand; elsewhere frames keep their usual schedule.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn request_vsync() {}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
 
