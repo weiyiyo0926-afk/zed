@@ -87,6 +87,9 @@ impl WindowsPlatformState {
     }
 }
 
+/// How often an idle vsync thread wakes to check for a lost device.
+const DEVICE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl WindowsPlatform {
     pub(crate) fn new() -> Result<Self> {
         unsafe {
@@ -250,21 +253,31 @@ impl WindowsPlatform {
                 let mut last_frame: Option<std::time::Instant> = None;
                 loop {
                     wait_while_vsync_paused();
-                    wait_for_vsync_demand();
+                    // Without a request the thread still wakes once a second, so a lost
+                    // device is noticed while nothing is drawn.
+                    if !wait_for_vsync_demand(DEVICE_CHECK_INTERVAL) {
+                        if check_device_lost(&directx_device.device) {
+                            handle_gpu_device_lost(
+                                &mut directx_device,
+                                platform_window.as_raw(),
+                                validation_number,
+                                &all_windows,
+                                &text_system,
+                            );
+                        }
+                        continue;
+                    }
                     // Paused while waiting for a request: keep the request for the resume
                     // instead of spending it on paints the closed gates would drop.
                     if vsync_paused() {
                         continue;
                     }
-                    // Frames are at most one refresh interval apart, and a request after a
-                    // quiet stretch is served at once. Waiting for DWM instead (DwmFlush)
-                    // held frames back by up to 160 ms on an unchanging desktop, where DWM
-                    // composes rarely; composition swap chains do not tear either way.
-                    if let Some(at) = last_frame {
-                        let wait = vsync_provider.interval().saturating_sub(at.elapsed());
-                        if !wait.is_zero() {
-                            std::thread::sleep(wait);
-                        }
+                    // A request after a quiet stretch is served at once: on an unchanging
+                    // desktop DWM composes rarely, and DwmFlush held such a frame back by up
+                    // to 160 ms. Frames that follow each other closely wait for the
+                    // compositor as before, so animation keeps the display's rhythm.
+                    if last_frame.is_some_and(|at| at.elapsed() < vsync_provider.interval()) {
+                        vsync_provider.wait_for_vsync();
                     }
                     take_vsync_demand();
                     last_frame = Some(std::time::Instant::now());

@@ -1,10 +1,13 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use util::ResultExt;
 use windows::Win32::{
     Foundation::HWND,
-    Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
+    Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
     System::Performance::QueryPerformanceFrequency,
 };
 
@@ -76,14 +79,17 @@ impl FrameDemand {
         }
     }
 
-    fn wait(&self) {
-        if let Ok(mut requested) = self.requested.lock() {
-            while !*requested {
-                match self.wake.wait(requested) {
-                    Ok(next) => requested = next,
-                    Err(_) => return,
-                }
-            }
+    /// Wait up to `timeout` for a request; whether one is pending.
+    fn wait(&self, timeout: Duration) -> bool {
+        let Ok(requested) = self.requested.lock() else {
+            return true;
+        };
+        match self
+            .wake
+            .wait_timeout_while(requested, timeout, |requested| !*requested)
+        {
+            Ok((requested, _)) => *requested,
+            Err(_) => true,
         }
     }
 
@@ -96,14 +102,29 @@ impl FrameDemand {
 
 static VSYNC_DEMAND: FrameDemand = FrameDemand::new();
 
+#[cfg(test)]
+thread_local! {
+    /// Requests made on this thread, so a test can see that a call site asks for a frame.
+    static REQUESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Requests made on the calling thread so far.
+#[cfg(test)]
+pub(crate) fn vsync_requests_on_this_thread() -> u32 {
+    REQUESTS.with(std::cell::Cell::get)
+}
+
 /// Ask the vsync thread to redraw the windows at the next vsync.
 pub(crate) fn request_vsync() {
+    #[cfg(test)]
+    REQUESTS.with(|requests| requests.set(requests.get() + 1));
     VSYNC_DEMAND.request();
 }
 
-/// Block the calling (VSyncProvider) thread until a window asks for a frame.
-pub(crate) fn wait_for_vsync_demand() {
-    VSYNC_DEMAND.wait();
+/// Block the calling (VSyncProvider) thread until a window asks for a frame, at most
+/// `timeout`; whether one is pending.
+pub(crate) fn wait_for_vsync_demand(timeout: Duration) -> bool {
+    VSYNC_DEMAND.wait(timeout)
 }
 
 /// Consume the request right before the windows are invalidated; a request made after
@@ -123,10 +144,9 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
-/// The display's refresh interval, read once from DWM. Quiet: frames are paced by this
-/// interval on the vsync thread instead of waiting for DWM with `DwmFlush`.
 pub(crate) struct VSyncProvider {
     interval: Duration,
+    f: Box<dyn Fn() -> bool>,
 }
 
 impl VSyncProvider {
@@ -135,12 +155,32 @@ impl VSyncProvider {
             .context("Failed to get DWM interval")
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
-        Self { interval }
+        let f = Box::new(|| unsafe { DwmFlush().is_ok() });
+        Self { interval, f }
     }
 
-    /// The display's refresh interval.
+    /// The display's refresh interval when the provider was made. Quiet: it only tells
+    /// whether two frames follow each other closely; the frames themselves are paced by
+    /// `wait_for_vsync`, which follows the compositor.
     pub(crate) fn interval(&self) -> Duration {
         self.interval
+    }
+
+    pub(crate) fn wait_for_vsync(&self) {
+        let vsync_start = Instant::now();
+        let wait_succeeded = (self.f)();
+        let elapsed = vsync_start.elapsed();
+        // DwmFlush and DCompositionWaitForCompositorClock returns very early
+        // instead of waiting until vblank when the monitor goes to sleep or is
+        // unplugged (nothing to present due to desktop occlusion). We use 1ms as
+        // a threshold for the duration of the wait functions and fallback to
+        // Sleep() if it returns before that. This could happen during normal
+        // operation for the first call after the vsync thread becomes non-idle,
+        // but it shouldn't happen often.
+        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
+            log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
+            std::thread::sleep(self.interval);
+        }
     }
 }
 
@@ -172,30 +212,90 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TestAppContext, window::WindowInvalidator};
+
+    const LONG: Duration = Duration::from_secs(5);
 
     #[test]
     fn the_vsync_thread_sleeps_until_a_window_asks_for_a_frame() {
         let demand: &'static FrameDemand = Box::leak(Box::new(FrameDemand::new()));
         // A new provider starts with one request, so the first windows get drawn.
-        demand.wait();
+        assert!(demand.wait(LONG));
         demand.take();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            demand.wait();
-            done_tx.send(()).unwrap();
+            done_tx.send(demand.wait(LONG)).unwrap();
         });
         assert!(
             done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
             "the thread must wait while nothing asked for a frame"
         );
         demand.request();
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("a request wakes the thread");
+        assert!(
+            done_rx
+                .recv_timeout(LONG)
+                .expect("a request wakes the thread")
+        );
         waiter.join().unwrap();
         // The request stays until the thread consumes it, so one made during the vsync
         // wait is not lost.
-        demand.wait();
+        assert!(demand.wait(LONG));
         demand.take();
+    }
+
+    #[test]
+    fn an_idle_wait_ends_without_a_request_so_the_device_can_be_checked() {
+        let demand = FrameDemand::new();
+        demand.take();
+        let started = Instant::now();
+        assert!(!demand.wait(Duration::from_millis(50)));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
+
+    /// The requests `action` makes on this thread.
+    fn requests(action: impl FnOnce()) -> u32 {
+        let before = vsync_requests_on_this_thread();
+        action();
+        vsync_requests_on_this_thread() - before
+    }
+
+    #[test]
+    fn a_new_or_dirtied_window_asks_for_a_frame() {
+        assert_eq!(requests(|| drop(WindowInvalidator::new())), 1);
+        let invalidator = WindowInvalidator::new();
+        assert_eq!(requests(|| invalidator.set_dirty(true)), 1);
+        assert_eq!(requests(|| invalidator.set_dirty(false)), 0);
+    }
+
+    #[test]
+    fn a_notified_view_and_a_next_frame_callback_ask_for_a_frame() {
+        struct Counter;
+        impl crate::Render for Counter {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl crate::IntoElement {
+                crate::div()
+            }
+        }
+        let mut cx = TestAppContext::single();
+        let (view, cx) = cx.add_window_view(|_, _| Counter);
+        cx.run_until_parked();
+        assert_eq!(
+            requests(|| cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()))),
+            1
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            requests(|| cx.update(|window, _| window.on_next_frame(|_, _| {}))),
+            1
+        );
+    }
+
+    #[test]
+    fn resuming_asks_for_a_frame() {
+        set_vsync_paused(true);
+        assert_eq!(requests(|| set_vsync_paused(false)), 1);
     }
 }
