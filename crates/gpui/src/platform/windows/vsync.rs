@@ -1,13 +1,10 @@
-use std::{
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result};
 use util::ResultExt;
 use windows::Win32::{
     Foundation::HWND,
-    Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
+    Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
     System::Performance::QueryPerformanceFrequency,
 };
 
@@ -29,6 +26,16 @@ pub fn set_vsync_paused(paused: bool) {
             wake.notify_all();
         }
     }
+    if !paused {
+        // A window may have been dirtied while paused and its paint dropped by a closed
+        // gate; resuming must draw it without waiting for the next change.
+        request_vsync();
+    }
+}
+
+/// Whether the vsync-driven redraw is paused right now.
+pub(crate) fn vsync_paused() -> bool {
+    VSYNC_PAUSED.0.lock().map(|paused| *paused).unwrap_or(false)
 }
 
 /// Block the calling (VSyncProvider) thread while vsync is paused.
@@ -116,9 +123,10 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
+/// The display's refresh interval, read once from DWM. Quiet: frames are paced by this
+/// interval on the vsync thread instead of waiting for DWM with `DwmFlush`.
 pub(crate) struct VSyncProvider {
     interval: Duration,
-    f: Box<dyn Fn() -> bool>,
 }
 
 impl VSyncProvider {
@@ -127,25 +135,12 @@ impl VSyncProvider {
             .context("Failed to get DWM interval")
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
-        let f = Box::new(|| unsafe { DwmFlush().is_ok() });
-        Self { interval, f }
+        Self { interval }
     }
 
-    pub(crate) fn wait_for_vsync(&self) {
-        let vsync_start = Instant::now();
-        let wait_succeeded = (self.f)();
-        let elapsed = vsync_start.elapsed();
-        // DwmFlush and DCompositionWaitForCompositorClock returns very early
-        // instead of waiting until vblank when the monitor goes to sleep or is
-        // unplugged (nothing to present due to desktop occlusion). We use 1ms as
-        // a threshold for the duration of the wait functions and fallback to
-        // Sleep() if it returns before that. This could happen during normal
-        // operation for the first call after the vsync thread becomes non-idle,
-        // but it shouldn't happen often.
-        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
-            log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
-            std::thread::sleep(self.interval);
-        }
+    /// The display's refresh interval.
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval
     }
 }
 

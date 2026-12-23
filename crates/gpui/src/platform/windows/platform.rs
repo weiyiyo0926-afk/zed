@@ -247,11 +247,27 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut last_frame: Option<std::time::Instant> = None;
                 loop {
                     wait_while_vsync_paused();
                     wait_for_vsync_demand();
-                    vsync_provider.wait_for_vsync();
+                    // Paused while waiting for a request: keep the request for the resume
+                    // instead of spending it on paints the closed gates would drop.
+                    if vsync_paused() {
+                        continue;
+                    }
+                    // Frames are at most one refresh interval apart, and a request after a
+                    // quiet stretch is served at once. Waiting for DWM instead (DwmFlush)
+                    // held frames back by up to 160 ms on an unchanging desktop, where DWM
+                    // composes rarely; composition swap chains do not tear either way.
+                    if let Some(at) = last_frame {
+                        let wait = vsync_provider.interval().saturating_sub(at.elapsed());
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                    }
                     take_vsync_demand();
+                    last_frame = Some(std::time::Instant::now());
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,
